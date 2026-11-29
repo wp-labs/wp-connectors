@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.0] - 2026-11-29
+
+### Added
+
+- **OML 脱敏统计指标**：VictoriaMetrics / Prometheus 导出端新增 `oml_privacy_handled_total`
+  （标签 `oml_name`、`op`、`kind`、`outcome`、`reason`）与 `oml_privacy_fragments_total`，
+  可以直接回答「每个模型实际安全处理了多少条数据、抹掉了多少敏感片段、有没有走 fail-closed」，
+  并能在 Grafana 上对「配了但一条都没跑」的模型告警。数据由 `wp-motor` 的 monitor 以
+  `stage="Privacy"` 的统计记录推送，无需用户额外配置。
+
+### Fixed
+
+- **VictoriaMetrics 样本时间戳未生效**：导入 URL 的参数名写成了 `time_stamp`（VM 只认 `timestamp`），
+  所有样本都会落到入库时间，回填、补数和多实例时序对齐因此错位。顺带补上
+  `Content-Type: text/plain; version=0.0.4`，并在端点自带 query 参数时用 `&` 拼接（不再出现两个 `?`）。
+
 ## [0.25.0] - 2026-11-26
 
 ### Added

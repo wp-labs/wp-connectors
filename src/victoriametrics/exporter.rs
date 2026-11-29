@@ -26,6 +26,8 @@ enum Stage {
     Evictor,
     /// wfusion runtime 的分配器统计阶段。
     Alloc,
+    /// OML 隐私算子（mask / mask_text / hash / tokenize）的统计。
+    Privacy,
 }
 
 use crate::victoriametrics::wfusion_metrics::{
@@ -35,7 +37,9 @@ use crate::victoriametrics::wfusion_metrics::{
     window_rows_stat,
 };
 
-use super::wparse_metrics::{parse_all_stat, receive_data_stat, sink_stat, system_usage_stat};
+use super::wparse_metrics::{
+    parse_all_stat, privacy_stat, receive_data_stat, sink_stat, system_usage_stat,
+};
 pub(crate) struct VictoriaMetricExporter {
     write_url: String,
     client: reqwest::Client,
@@ -47,6 +51,12 @@ pub(crate) struct VictoriaMetricExporter {
 
 fn duration_millis_i64(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// VM 的导入 URL：时间戳必须用 `timestamp`（毫秒）传递，且要兼容端点自带 query 参数。
+fn import_url(write_url: &str, ts: i64) -> String {
+    let separator = if write_url.contains('?') { '&' } else { '?' };
+    format!("{write_url}{separator}timestamp={ts}")
 }
 
 impl Clone for VictoriaMetricExporter {
@@ -165,10 +175,13 @@ impl VictoriaMetricExporter {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0)
         });
-        // let buffer = append_timestamp_to_each_sample(&buffer, ts);
-        let url = format!("{}?time_stamp={}", write_url, ts);
+        // VM 的导入接口只认 `timestamp`（毫秒）这个 query 参数；写成 `time_stamp` 会被忽略，
+        // 样本会一律落到入库时间，导致回填/补数与跨实例对齐错位。
+        let url = import_url(write_url, ts);
         let response = client
             .post(&url)
+            // VM 不校验 Content-Type，但兼容性更好的网关（或换成 Prometheus）会要求它。
+            .header(reqwest::header::CONTENT_TYPE, "text/plain; version=0.0.4")
             .body(buffer)
             .send()
             .await
@@ -229,6 +242,9 @@ impl wp_connector_api::AsyncRecordSink for VictoriaMetricExporter {
                     }
                     Stage::Event => {
                         event_e2e_latency_second_p99_stat(data);
+                    }
+                    Stage::Privacy => {
+                        privacy_stat(data);
                     }
                     Stage::Evictor | Stage::Alloc => {}
                 },
@@ -294,7 +310,8 @@ mod tests {
         RouteErrorsTotal, RuleMatchesTotal, WINDOW_ROWS_TOTAL, WindowRowsTotal,
     };
     use crate::victoriametrics::wparse_metrics::{
-        PARSE_ALL, RECV_FROM_SOURCE, SEND_TO_SINK, parse_all, send_sink, source_values,
+        PARSE_ALL, PRIVACY_FRAGMENTS, PRIVACY_HANDLED, PrivacyFragmentsMetrics, PrivacyMetrics,
+        RECV_FROM_SOURCE, SEND_TO_SINK, parse_all, send_sink, source_values,
     };
     use wp_connector_api::AsyncRecordSink;
     use wp_model_core::model::{DataField, DataRecord};
@@ -306,10 +323,44 @@ mod tests {
     }
 
     #[test]
+    fn privacy_metric_names_match_record_contract() {
+        use crate::victoriametrics::wparse_metrics::{
+            PRIVACY_FRAGMENTS_METRIC, PRIVACY_HANDLED_METRIC,
+        };
+        use prometheus::core::Collector;
+
+        // 注册名与“记录 name → 指标”分发用的常量必须是同一个字符串。
+        let handled: Vec<String> = PRIVACY_HANDLED
+            .desc()
+            .iter()
+            .map(|d| d.fq_name.clone())
+            .collect();
+        assert_eq!(handled, vec![PRIVACY_HANDLED_METRIC.to_string()]);
+        let fragments: Vec<String> = PRIVACY_FRAGMENTS
+            .desc()
+            .iter()
+            .map(|d| d.fq_name.clone())
+            .collect();
+        assert_eq!(fragments, vec![PRIVACY_FRAGMENTS_METRIC.to_string()]);
+    }
+
+    #[test]
+    fn import_url_uses_timestamp_and_keeps_existing_query() {
+        assert_eq!(
+            import_url("http://h:8428/api/v1/import/prometheus", 123),
+            "http://h:8428/api/v1/import/prometheus?timestamp=123"
+        );
+        assert_eq!(
+            import_url("http://h:8428/api/v1/import/prometheus?extra_label=a=b", 7),
+            "http://h:8428/api/v1/import/prometheus?extra_label=a=b&timestamp=7"
+        );
+    }
+
+    #[test]
     fn stage_parse_all_variants_and_reject_invalid() {
         let cases = &[
             "Pick", "Parse", "Sink", "Receiver", "Router", "Window", "Rule", "Alert", "Event",
-            "Evictor", "Alloc",
+            "Evictor", "Alloc", "Privacy",
         ];
         for &s in cases {
             assert!(s.parse::<Stage>().is_ok(), "stage '{}' should parse", s);
@@ -333,6 +384,138 @@ mod tests {
     }
 
     /// 测试 sink_record 更新指标
+    #[tokio::test]
+    async fn privacy_zero_count_still_materializes_the_series() {
+        use crate::victoriametrics::wparse_metrics::privacy_stat;
+
+        // 0 值行必须落成 0 序列，否则「配了但没跑」在面板上根本不可见。
+        let oml = "oml-privacy-zero-line";
+        let mut record = DataRecord::default();
+        record.append(DataField::from_chars("name", "oml_privacy_handled_total"));
+        record.append(DataField::from_chars("wp_oml_name", oml));
+        record.append(DataField::from_chars("op", "mask"));
+        record.append(DataField::from_chars("kind", "mobile"));
+        record.append(DataField::from_chars("outcome", "applied"));
+        record.append(DataField::from_chars("reason", "none"));
+        record.append(DataField::from_int("total", 0));
+        privacy_stat(&record);
+
+        let series_exists = prometheus::gather()
+            .iter()
+            .find(|f| f.name() == "oml_privacy_handled_total")
+            .map(|f| {
+                f.get_metric().iter().any(|m| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.name() == "oml_name" && l.value() == oml)
+                })
+            })
+            .unwrap_or(false);
+        assert!(series_exists, "0-value row must create the series");
+    }
+
+    #[tokio::test]
+    async fn privacy_unknown_name_is_ignored() {
+        use crate::victoriametrics::wparse_metrics::privacy_stat;
+
+        let oml = "oml-privacy-unknown-name";
+        let mut record = DataRecord::default();
+        record.append(DataField::from_chars("name", "not_a_privacy_metric"));
+        record.append(DataField::from_chars("wp_oml_name", oml));
+        record.append(DataField::from_chars("op", "mask"));
+        record.append(DataField::from_chars("kind", "mobile"));
+        record.append(DataField::from_chars("outcome", "applied"));
+        record.append(DataField::from_chars("reason", "none"));
+        record.append(DataField::from_int("total", 5));
+        privacy_stat(&record);
+
+        let leaked = prometheus::gather()
+            .iter()
+            .find(|f| f.name() == "oml_privacy_handled_total")
+            .map(|f| {
+                f.get_metric().iter().any(|m| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.name() == "oml_name" && l.value() == oml)
+                })
+            })
+            .unwrap_or(false);
+        assert!(!leaked, "records with an unknown name must be ignored");
+    }
+
+    #[tokio::test]
+    async fn sink_record_updates_privacy_metrics() {
+        let mut exporter = test_exporter();
+
+        // 标签值全局共享，用独占名字避免与其它用例（并行）互相污染。
+        let oml = "oml-privacy-exporter-test";
+        let mut handled = PrivacyMetrics::new();
+        handled.oml_name = oml.into();
+        handled.op = "mask_text".into();
+        handled.kind = "pii".into();
+        handled.outcome = "applied".into();
+        handled.reason = "none".into();
+        let counter = PRIVACY_HANDLED.with_label_values(&handled.values());
+        let before = counter.get();
+
+        let mut record = DataRecord::default();
+        record.append(DataField::from_chars("stage", "Privacy"));
+        record.append(DataField::from_chars("name", "oml_privacy_handled_total"));
+        record.append(DataField::from_chars("wp_oml_name", oml));
+        record.append(DataField::from_chars("op", "mask_text"));
+        record.append(DataField::from_chars("kind", "pii"));
+        record.append(DataField::from_chars("outcome", "applied"));
+        record.append(DataField::from_chars("reason", "none"));
+        record.append(DataField::from_int("total", 4));
+        exporter.sink_record(&record).await.unwrap();
+        assert_eq!(counter.get(), before + 4);
+
+        // fragments 指标：只带 3 个维度。
+        let mut frag = PrivacyFragmentsMetrics::new();
+        frag.oml_name = oml.into();
+        frag.op = "mask_text".into();
+        frag.kind = "pii".into();
+        let frag_counter = PRIVACY_FRAGMENTS.with_label_values(&frag.values());
+        let frag_before = frag_counter.get();
+
+        let mut record = DataRecord::default();
+        record.append(DataField::from_chars("stage", "Privacy"));
+        record.append(DataField::from_chars("name", "oml_privacy_fragments_total"));
+        record.append(DataField::from_chars("wp_oml_name", oml));
+        record.append(DataField::from_chars("op", "mask_text"));
+        record.append(DataField::from_chars("kind", "pii"));
+        record.append(DataField::from_int("total", 9));
+        exporter.sink_record(&record).await.unwrap();
+        assert_eq!(frag_counter.get(), frag_before + 9);
+    }
+
+    #[tokio::test]
+    async fn privacy_record_with_empty_reason_is_dropped() {
+        use crate::victoriametrics::wparse_metrics::privacy_stat;
+
+        // is_valid() 要求标签非空：reason 为空的记录必须整条丢弃（而不是给出误导性的空标签）。
+        let oml = "oml-privacy-empty-reason";
+        let mut handled = PrivacyMetrics::new();
+        handled.oml_name = oml.into();
+        handled.op = "mask".into();
+        handled.kind = "mobile".into();
+        handled.outcome = "applied".into();
+        handled.reason = "".into();
+        let counter = PRIVACY_HANDLED.with_label_values(&handled.values());
+        let before = counter.get();
+
+        let mut record = DataRecord::default();
+        record.append(DataField::from_chars("name", "oml_privacy_handled_total"));
+        record.append(DataField::from_chars("wp_oml_name", oml));
+        record.append(DataField::from_chars("op", "mask"));
+        record.append(DataField::from_chars("kind", "mobile"));
+        record.append(DataField::from_chars("outcome", "applied"));
+        record.append(DataField::from_chars("reason", ""));
+        record.append(DataField::from_int("total", 7));
+        privacy_stat(&record);
+        assert_eq!(counter.get(), before, "empty reason must not be exported");
+    }
+
     #[tokio::test]
     async fn sink_record_updates_metrics() {
         let mut exporter = test_exporter();

@@ -34,6 +34,11 @@ use wp_model_core::model::Value;
 
 /// 一次 sysinfo 刷新同时更新 CPU + 内存两个 gauge，避免重复的系统调用开销。
 /// 在定时 flush 任务中调用，采样间隔即 flush_secs。
+/// 隐私指标名。**必须与 `wp-motor` monitor 记录里的 `name` 字段一致** —— 那边是
+/// 跨仓常量（`runtime/supervisor/monitor.rs` 的 `PRIVACY_OP_METRIC`），改任一侧都要同步。
+pub const PRIVACY_HANDLED_METRIC: &str = "oml_privacy_handled_total";
+pub const PRIVACY_FRAGMENTS_METRIC: &str = "oml_privacy_fragments_total";
+
 pub(crate) fn system_usage_stat(system: &mut System) {
     if let Some((cpu, mem)) = current_process_usage(system) {
         CPU_USAGE
@@ -145,6 +150,58 @@ pub fn sink_stat(data: &DataRecord) {
     }
 }
 
+fn record_count(data: &DataRecord) -> u64 {
+    match data.get2("total").opt().get_value() {
+        Some(Value::Int(n)) if *n > 0 => *n as u64,
+        _ => 0,
+    }
+}
+
+fn text_field(data: &DataRecord, name: &str) -> String {
+    match data.get2(name).opt().get_value() {
+        Some(Value::Chars(v)) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// OML 隐私统计：按统计记录的 `name` 分发到两个指标族。
+///
+/// 记录由 `wp-motor` 的 monitor 每个统计窗口产出，与 pick/parse/sink 走同一条链路。
+pub fn privacy_stat(data: &DataRecord) {
+    let name = text_field(data, "name");
+    let count = record_count(data);
+    match name.as_str() {
+        PRIVACY_HANDLED_METRIC => {
+            let mut values = PrivacyMetrics::new();
+            values.oml_name = text_field(data, "wp_oml_name");
+            values.op = text_field(data, "op");
+            values.kind = text_field(data, "kind");
+            values.outcome = text_field(data, "outcome");
+            // 非 error 行的 reason 是 "none"：空标签值会被 is_valid() 整条丢弃。
+            values.reason = text_field(data, "reason");
+            values.tenant_id = record_tenant_id(data);
+            if values.is_valid() {
+                PRIVACY_HANDLED
+                    .with_label_values(&values.values())
+                    .inc_by(count);
+            }
+        }
+        PRIVACY_FRAGMENTS_METRIC => {
+            let mut values = PrivacyFragmentsMetrics::new();
+            values.oml_name = text_field(data, "wp_oml_name");
+            values.op = text_field(data, "op");
+            values.kind = text_field(data, "kind");
+            values.tenant_id = record_tenant_id(data);
+            if values.is_valid() {
+                PRIVACY_FRAGMENTS
+                    .with_label_values(&values.values())
+                    .inc_by(count);
+            }
+        }
+        _ => {}
+    }
+}
+
 macro_rules! generate_metrics {
     ($name:ident; $($field:ident), *) => {
         #[derive(Default, Debug)] pub struct $name { $(pub $field: String,)* }
@@ -177,6 +234,8 @@ generate_metrics!(RecvMetrics; pid, access_type, access_name, instance, source_t
 generate_metrics!(ParseAllMetrics; pid, access_type, access_name, instance, package_name, rule_name, tenant_id);
 // generate_extend_metrics!(ParseMetrics; pid, rule_name, wp_src_ip, log_business, log_type, log_desc, pos_sn);
 generate_metrics!(SinkMetrics; pid, access_type, access_name, instance, sink_group, sink_name, tenant_id);
+generate_metrics!(PrivacyMetrics; pid, access_type, access_name, instance, oml_name, op, kind, outcome, reason, tenant_id);
+generate_metrics!(PrivacyFragmentsMetrics; pid, access_type, access_name, instance, oml_name, op, kind, tenant_id);
 
 lazy_static! {
     pub static ref PID: String = sysinfo::get_current_pid()
@@ -209,6 +268,20 @@ lazy_static! {
         &MemoryMetrics::labels()
     )
     .expect("register wparse_memory_usage fail");
+    /// OML 隐私算子安全处理的数据条数（mask / mask_text / hash / tokenize）。
+    pub static ref PRIVACY_HANDLED: IntCounterVec = register_int_counter_vec!(
+        PRIVACY_HANDLED_METRIC,
+        "Number of values safely handled by OML privacy operators.",
+        &PrivacyMetrics::labels()
+    )
+    .expect("register oml_privacy_handled_total fail");
+    /// 实际抹掉的敏感片段数（仅 mask_text 有意义）。
+    pub static ref PRIVACY_FRAGMENTS: IntCounterVec = register_int_counter_vec!(
+        PRIVACY_FRAGMENTS_METRIC,
+        "Number of sensitive fragments actually masked by OML privacy operators.",
+        &PrivacyFragmentsMetrics::labels()
+    )
+    .expect("register oml_privacy_fragments_total fail");
 }
 
 #[cfg(test)]
