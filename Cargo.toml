@@ -70,7 +70,7 @@ repository = "https://github.com/wp-labs/wp-connectors"
 homepage = "https://github.com/wp-labs/wp-connectors"
 
 [features]
-default = ["kafka", "mysql", "postgres", "prometheus", "victoriametrics", "victorialogs", "doris", "count", "clickhouse", "elasticsearch", "http", "udp"]
+default = ["kafka", "mysql", "postgres", "prometheus", "victoriametrics", "victorialogs", "doris", "count", "clickhouse", "elasticsearch", "http"]
 kafka = [ "dep:rdkafka-wrap", "rdkafka-wrap/ssl", "rdkafka-wrap/sasl"]
 mysql = []
 postgres = []
@@ -101,7 +101,6 @@ doris = ["dep:reqwest"]
 elasticsearch = ["dep:reqwest"]
 clickhouse = ["dep:reqwest", "dep:clickhouse"]
 http = ["dep:reqwest", "dep:flate2", "dep:base64", "dep:actix-web"]
-udp = ["dep:socket2"]
 
 [dependencies]
 wp-connector-api = { workspace = true }
@@ -146,7 +145,6 @@ flate2 = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 sysinfo = { version = "0.39", default-features = false, features = ["system"], optional = true }
 strum = { version = "0.28", features = ["derive"], optional = true }
-socket2 = {version = "0.6", optional = true}
 
 [dev-dependencies]
 anyhow = { workspace = true }
