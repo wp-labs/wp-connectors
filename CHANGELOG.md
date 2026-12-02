@@ -5,11 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.27.0] - 2026-12-02
 
 ### Removed
 
-- **UDP Sink**：已迁至 `wp-core-connectors`（`kind = "udp"` / `UdpFactory`）。本仓库删除 `udp` feature、`src/udp/` 与可选依赖 `socket2`；调用方请改为注册 `wp_core_connectors::sinks::udp::UdpFactory`。
+- **破坏性：UDP Sink 已迁至 `wp-core-connectors`**（`kind = "udp"` / `UdpFactory`）。本仓库删除 `udp` feature、`src/udp/` 与可选依赖 `socket2`；调用方请改为注册 `wp_core_connectors::sinks::udp::UdpFactory`，配置项与原来基本一致（新增 `fmt` / `send_buffer_size`）。
 
 ## [0.26.0] - 2026-11-29
 
