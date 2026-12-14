@@ -23,7 +23,7 @@ wp-specs =  "0.13"
 wp-conf-base = "0.7"
 wp-data-fmt = "0.10"
 
-orion_exp = "0.1"
+orion_exp = "0.2"
 orion-error = "0.9"
 orion_conf = { version = "0.8", features = ["yaml", "toml"] }
 
