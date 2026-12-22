@@ -1,0 +1,155 @@
+# WParse/WFusion 兼容规则；作为 sink params 使用。
+mapping = "rules"
+
+[[metrics]]
+match_fields = { "/stage" = "Pick", "/name" = "pick_stat" }
+output_name = "wparse_receive_data"
+value_field = "total"
+type = "counter"
+help = "Number of logs obtained from the data source."
+labels = { source_type = "wp_source_type", source_name = ["wp_access_ip", "target"], tenant_id = "tenant_id" }
+compat = "warp-parse"
+
+[[metrics]]
+match_fields = { "/stage" = "Parse", "/name" = "parse_stat" }
+output_name = "wparse_parse_all"
+value_field = "total"
+type = "counter"
+help = "Number of logs parse."
+labels = { package_name = "wp_package_name", rule_name = "wp_rule_name", tenant_id = "tenant_id" }
+compat = "warp-parse"
+
+[[metrics]]
+match_fields = { "/stage" = "Sink", "/name" = "sink_stat" }
+output_name = "wparse_send_to_sink"
+value_field = "success"
+type = "counter"
+help = "The count of send to sink."
+labels = { sink_group = "wp_sink_group", sink_name = "wp_sink_name", tenant_id = "tenant_id" }
+compat = "warp-parse"
+
+[[metrics]]
+match_fields = { "/stage" = "Receiver", "/name" = "rows_total" }
+output_name = "wf_receive_total"
+value_field = "value"
+type = "counter"
+help = "Total number of records received by warp-fusion"
+labels = { source_name = "label", source_type = "source_type", machine_name = "machine", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Router", "/name" = "route_errors_total" }
+output_name = "wf_route_errors_total"
+value_field = "value"
+type = "counter"
+help = "Total number of routing errors in warp-fusion"
+labels = { source_name = "label", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Window", "/name" = "rows" }
+output_name = "wf_window_rows_total"
+value_field = "value"
+type = "gauge"
+help = "Total number of rows processed in warp-fusion windows"
+labels = { window_name = "label", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Window", "/name" = "memory_bytes" }
+output_name = "wf_window_memory_bytes"
+value_field = "value"
+type = "gauge"
+help = "Current memory usage of warp-fusion windows"
+labels = { window_name = "label", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Window", "/name" = "window_capacity_bytes" }
+output_name = "wf_window_memory_capacity_bytes"
+value_field = "value"
+type = "gauge"
+help = "Capacity of warp-fusion window memory"
+labels = { window_name = "label", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Window", "/name" = "late_total" }
+output_name = "wf_window_late_total"
+value_field = "value"
+type = "counter"
+help = "Total number of late events in warp-fusion windows"
+labels = { window_name = "label", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Rule", "/name" = "events_total" }
+output_name = "wf_rule_events_total"
+value_field = "value"
+type = "counter"
+help = "Total number of events processed by each rule in warp-fusion"
+labels = { rule_name = "label", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Rule", "/name" = "matches_total" }
+output_name = "wf_rule_matches_total"
+value_field = "value"
+type = "counter"
+help = "Total number of matches for each rule in warp-fusion"
+labels = { rule_name = "label", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Rule", "/name" = "instances" }
+output_name = "wf_rule_instances_total"
+value_field = "value"
+type = "gauge"
+help = "Total number of instances for each rule in warp-fusion"
+labels = { rule_name = "label", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Event", "/name" = "e2e_latency_seconds_p99" }
+output_name = "wf_event_e2e_latency_second_p99"
+value_field = "value"
+type = "gauge"
+help = "99th percentile of end-to-end latency for events in warp-fusion"
+labels = { tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Alert", "/name" = "emitted_total" }
+output_name = "wf_alert_emitted_total"
+value_field = "value"
+type = "counter"
+help = "Total number of alerts emitted by warp-fusion"
+labels = { alert_name = "label", machine_name = "machine", scope_key = "scope_key", tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Alert", "/name" = "sink_dispatch_failed_total" }
+output_name = "wf_alert_dispatch_failed_total"
+value_field = "value"
+type = "counter"
+help = "Total number of alerts failed to dispatch in warp-fusion"
+labels = { tenant_id = "tenant_id" }
+compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Privacy", "/name" = "oml_privacy_handled_total" }
+output_name = "oml_privacy_handled_total"
+value_field = "total"
+type = "counter"
+help = "OML 隐私算子处理次数"
+labels = { oml_name = "wp_oml_name", op = "op", kind = "kind", outcome = "outcome", reason = "reason", tenant_id = "tenant_id" }
+compat = "warp-parse"
+
+[[metrics]]
+match_fields = { "/stage" = "Privacy", "/name" = "oml_privacy_fragments_total" }
+output_name = "oml_privacy_fragments_total"
+value_field = "total"
+type = "counter"
+help = "OML 隐私算子实际遮蔽的敏感片段数"
+labels = { oml_name = "wp_oml_name", op = "op", kind = "kind", tenant_id = "tenant_id" }
+compat = "warp-parse"

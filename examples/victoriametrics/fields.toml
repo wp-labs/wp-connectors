@@ -1,0 +1,12 @@
+# 作为 sink params 使用；演示通用 JSON 字段映射。
+mapping = "fields" # 使用字段映射模式；不会自动切换为 rules 模式。
+name_field = "__name__" # 从该字段读取输入指标名。
+value_field = "values" # 从该字段读取数值；未单独指定时默认按 Gauge 输出。
+keep_labels = ["host", "tenant_id"] # 只保留这两个输入字段作为标签。
+label_aliases = { host = "instance" } # 将输入标签 host 重命名为 Prometheus 标签 instance。
+
+# 每条 metrics 定义一个输入指标到输出指标的映射。
+[[metrics]]
+match_name = "requests" # 输入记录的 __name__ 为 requests 时匹配。
+output_name = "http_requests_total" # 写入 VictoriaMetrics 的指标名。
+type = "counter" # values 是本次新增量，sink 按 Counter 语义累加；指标名采用 _total 后缀。
