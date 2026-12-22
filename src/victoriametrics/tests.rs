@@ -34,6 +34,7 @@ fn make_sink(config: VictoriaMetric) -> VictoriaMetricExporter {
                 .build()
                 .unwrap(),
             metric_store: Arc::new(SharedMetricStore::new()),
+            flush_progress: Arc::new(Mutex::new(BTreeMap::new())),
             flush_task: None,
         })),
         mapper,
@@ -73,8 +74,8 @@ fn update(conf: &VictoriaMetric, value: Value) -> MetricUpdate {
 fn counter() -> VictoriaMetric {
     let mut conf = config();
     conf.metrics.push(MetricRule {
-        input: "requests".into(),
-        name: Some("http_requests_total".into()),
+        match_name: "requests".into(),
+        output_name: Some("http_requests_total".into()),
         kind: Some(MetricKind::Counter),
         ..Default::default()
     });
@@ -195,8 +196,152 @@ async fn invalid_durations_fail_validation_and_build() {
 }
 
 #[test]
+fn mapping_mode_ignores_other_mode_fields_but_requires_own_fields() {
+    let fields_with_rules_keys = json!({
+        "metrics":[{
+            "match_name":"requests",
+            "output_name":"http_requests_total",
+            "type":"counter",
+            "match_fields":{"/stage":"Pick"},
+            "compat":"warp-parse"
+        }]
+    });
+    VictoriaMetricFactory
+        .validate_spec(&spec(fields_with_rules_keys.clone()))
+        .unwrap();
+    let fields_conf = VictoriaMetric::from_params(&spec(fields_with_rules_keys).params).unwrap();
+    let sample = update(
+        &fields_conf,
+        json!({"__name__":"requests","values":3,"stage":"Pick"}),
+    );
+    assert_eq!(sample.name, "http_requests_total");
+    assert_eq!(sample.kind, MetricKind::Counter);
+    assert!(!sample.labels.contains_key("access_name"));
+    assert!(!sample.labels.contains_key("pid"));
+
+    let rules_with_match_name = json!({
+        "mapping":"rules",
+        "metrics":[{
+            "match_name":"ignored",
+            "match_fields":{"/stage":"Pick"},
+            "output_name":"wparse_receive_data",
+            "type":"counter",
+            "value_field":"total"
+        }]
+    });
+    VictoriaMetricFactory
+        .validate_spec(&spec(rules_with_match_name.clone()))
+        .unwrap();
+    let rules_conf = VictoriaMetric::from_params(&spec(rules_with_match_name).params).unwrap();
+    let sample = update(
+        &rules_conf,
+        json!({"stage":"Pick","total":3,"name":"ignored"}),
+    );
+    assert_eq!(sample.name, "wparse_receive_data");
+    assert_eq!(sample.value, 3.0);
+
+    for input in [
+        json!({"metrics":[{}]}),
+        json!({"metrics":[{"match_fields":{"/stage":"Pick"},"output_name":"n","type":"gauge"}]}),
+        json!({"mapping":"rules","metrics":[{"match_name":"a","output_name":"n","type":"gauge","value_field":"v"}]}),
+        json!({"mapping":"rules","metrics":[{"output_name":"n","type":"gauge","value_field":"v"}]}),
+    ] {
+        assert!(
+            VictoriaMetricFactory
+                .validate_spec(&spec(input.clone()))
+                .is_err(),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn equivalent_match_paths_identify_both_rules() {
+    let mut params = json!({"mapping":"rules","metrics":[
+        {"match_fields":{"stage":"x","a/b":1},"output_name":"first","value_field":"v","type":"counter"},
+        {"match_fields":{"/a~1b":1,"/stage":"x"},"output_name":"second","value_field":"v","type":"counter"}
+    ]});
+    let error = VictoriaMetricFactory
+        .validate_spec(&spec(params.clone()))
+        .unwrap_err()
+        .to_string();
+    for part in [
+        "metrics[0].match_fields",
+        "metrics[1].match_fields",
+        "first",
+        "second",
+        "/stage",
+        "/a~1b",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    params["metrics"][1]["match_fields"] = json!({"stage":"y","a/b":1});
+    VictoriaMetricFactory
+        .validate_spec(&spec(params.clone()))
+        .unwrap();
+    params["metrics"][1]["match_fields"] = json!({"stage":"x","/stage":"y"});
+    let error = VictoriaMetricFactory
+        .validate_spec(&spec(params))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("metrics[1].match_fields") && error.contains("/stage"),
+        "{error}"
+    );
+}
+
+#[test]
+fn reserved_dynamic_labels_require_rename_or_exclusion() {
+    let row = json!({"__name__":"load","values":1,"__internal":"a"});
+    let mut conf = VictoriaMetric::default();
+    for keep in [None, Some(vec!["__internal".into()])] {
+        conf.keep_labels = keep;
+        assert!(map_json_record(&Mapper::new(&conf).unwrap(), &row).is_err());
+    }
+    conf.label_aliases
+        .insert("__internal".into(), "internal".into());
+    assert_eq!(update(&conf, row.clone()).labels["internal"], "a");
+    conf.label_aliases.clear();
+    conf.drop_labels.push("__internal".into());
+    assert!(update(&conf, row).labels.is_empty());
+}
+
+#[test]
+fn invalid_explicit_offset_never_falls_back_to_configured_zone() {
+    for (format, offset) in [("%z", "+2500"), ("%:z", "-24:00"), ("%#z", "+25")] {
+        let conf = VictoriaMetric {
+            time_format: Some(format!("%Y-%m-%d %H:%M:%S {format}")),
+            time_zone: Some("+08:00".into()),
+            ..timed()
+        };
+        let row =
+            json!({"__name__":"load","values":1,"ts":format!("2026-01-01 12:00:00 {offset}")});
+        assert!(
+            map_json_record(&Mapper::new(&conf).unwrap(), &row).is_err(),
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn fields_example_renames_matching_metric() {
+    let conf: VictoriaMetric =
+        toml::from_str(include_str!("../../examples/victoriametrics/fields.toml")).unwrap();
+    let sample = update(&conf, json!({"__name__":"requests","values":3}));
+    assert_eq!(sample.name, "http_requests_total");
+    assert_eq!(sample.kind, MetricKind::Counter);
+    let other = update(&conf, json!({"__name__":"load","values":1}));
+    assert_eq!(other.name, "load");
+}
+
+#[test]
 fn configuration_rejects_invalid_contracts() {
     for input in [
+        json!({"metrics":[{"input_name":"a"}]}),
+        json!({"metrics":[{"match_name":"a","value":"v"}]}),
+        json!({"metrics":[{"match_name":"a","time":"ts"}]}),
+        json!({"metrics":[{"input":"a"}]}),
+        json!({"metrics":[{"match_name":"a","name":"b"}]}),
         json!({"mapping":"auto"}),
         json!({"unknown":true}),
         json!({"stage_field":"stage"}),
@@ -205,20 +350,25 @@ fn configuration_rejects_invalid_contracts() {
         json!({"api_path":""}),
         json!({"api_path":"/metrics#ignored"}),
         json!({"mapping":"rules"}),
+        // 旧键不能静默生效，避免迁移时漏改规则。
+        json!({"mapping":"rules","metrics":[{"match":{"stage":"x"},"output_name":"n","type":"gauge","value_field":"v"}]}),
+        json!({"mapping":"rules","metrics":[{"match_fields":{"/stage":"Pick"},"output_name":"n","type":"gauge","value_field":"v","context":"warp-parse"}]}),
+        json!({"mapping":"rules","metrics":[{"match_fields":{"/stage":"Pick"},"output_name":"n","type":"gauge","value_field":"v","compatibility":"warp-parse"}]}),
+        json!({"mapping":"rules","metrics":[{"match_fields":{"/stage":"Pick"},"output_name":"n","type":"gauge","value_field":"v","compat":"other"}]}),
         json!({"time_field":"ts","time_format":"%Q","time_zone":"+08:00"}),
         json!({"time_field":"ts","time_format":"%Y-%m-%d","time_zone":"Asia/Shanghai"}),
         json!({"name_field":"/bad~2path"}),
-        json!({"metrics":[{"input":"a","type":"gauge","mode":"delta"}]}),
-        json!({"metrics":[{"input":"a","name":"bad-name"}]}),
-        json!({"metrics":[{"input":"a","labels":{"x":[]}}]}),
-        json!({"metrics":[{"input":"a","labels":{"x":"values"}}]}),
-        json!({"metrics":[{"input":"a","format":"%Y"}]}),
-        json!({"metrics":[{"input":"a","unit":"s"}]}),
-        json!({"metrics":[{"input":"a","zone":"+08:00"}]}),
-        json!({"mapping":"rules","metrics":[{"stage":"Pick","input":"a"}]}),
-        json!({"metrics":[{"input":"a"},{"input":"a"}]}),
-        json!({"metrics":[{"input":"a","name":"x","type":"gauge"},{"input":"b","name":"x","type":"counter"}]}),
-        json!({"metrics":[{"input":"a","name":"x","help":"one"},{"input":"b","name":"x","help":"two"}]}),
+        json!({"metrics":[{"match_name":"a","type":"gauge","mode":"delta"}]}),
+        json!({"metrics":[{"match_name":"a","output_name":"bad-name"}]}),
+        json!({"metrics":[{"match_name":"a","labels":{"x":[]}}]}),
+        json!({"metrics":[{"match_name":"a","labels":{"x":"values"}}]}),
+        json!({"metrics":[{"match_name":"a","format":"%Y"}]}),
+        json!({"metrics":[{"match_name":"a","unit":"s"}]}),
+        json!({"metrics":[{"match_name":"a","zone":"+08:00"}]}),
+        json!({"mapping":"rules","metrics":[{"stage":"Pick","match_name":"a"}]}),
+        json!({"metrics":[{"match_name":"a"},{"match_name":"a"}]}),
+        json!({"metrics":[{"match_name":"a","output_name":"x","type":"gauge"},{"match_name":"b","output_name":"x","type":"counter"}]}),
+        json!({"metrics":[{"match_name":"a","output_name":"x","help":"one"},{"match_name":"b","output_name":"x","help":"two"}]}),
     ] {
         assert!(
             VictoriaMetricFactory
@@ -231,7 +381,7 @@ fn configuration_rejects_invalid_contracts() {
     let duplicate = conf.metrics[0].clone();
     conf.metrics.push(duplicate);
     assert!(Mapper::new(&conf).is_err());
-    let input = json!({"metrics":[{"input":"a","name":"x","labels":{"host":"host"}},{"input":"b","name":"x","labels":{"region":"region"}}]});
+    let input = json!({"metrics":[{"match_name":"a","output_name":"x","labels":{"host":"host"}},{"match_name":"b","output_name":"x","labels":{"region":"region"}}]});
     assert!(VictoriaMetricFactory.validate_spec(&spec(input)).is_ok());
 }
 
@@ -306,11 +456,40 @@ fn json_pointer_labels_filter_drop_and_alias() {
     conf.keep_labels = Some(vec!["host".into(), "up".into()]);
     conf.label_aliases =
         BTreeMap::from([("host".into(), "same".into()), ("up".into(), "same".into())]);
-    assert!(Mapper::new(&conf).is_err());
+    let sample = update(
+        &conf,
+        json!({"__name__":"load","values":1,"host":"node","up":true}),
+    );
+    assert_eq!(
+        sample.labels,
+        BTreeMap::from([("same".into(), "true".into())])
+    );
 }
 
 #[test]
-fn explicit_label_fallback_and_context() {
+fn compat_key_injects_legacy_labels() {
+    let conf = VictoriaMetric::from_params(
+        &spec(json!({
+            "mapping": "rules",
+            "metrics": [{
+                "match_fields": {"/stage": "Pick"},
+                "output_name": "wparse_receive_data",
+                "type": "counter",
+                "value_field": "total",
+                "compat": "warp-parse"
+            }]
+        }))
+        .params,
+    )
+    .unwrap();
+    let sample = update(&conf, json!({"stage": "Pick", "total": 3}));
+    assert_eq!(sample.labels["access_name"], "warp-parse");
+    assert_eq!(sample.labels["access_type"], "service");
+    assert_eq!(sample.labels["pid"], sample.labels["instance"]);
+}
+
+#[test]
+fn explicit_label_fallback_and_compat() {
     let mut conf = rules();
     let input = json!({"stage":"Pick","name":"pick_stat","total":3,"wp_source_type":"kafka","wp_access_ip":"preferred","target":"fallback"});
     let sample = update(&conf, input.clone());
@@ -337,7 +516,7 @@ fn explicit_label_fallback_and_context() {
         .labels
         .as_mut()
         .unwrap()
-        .insert("pid".into(), LabelPath::One("host".into()));
+        .insert("pid".into(), LabelPath::Single("host".into()));
     assert!(Mapper::new(&conf).is_err());
 }
 
@@ -347,10 +526,10 @@ fn drop_labels_excludes_explicit_label_mapping() {
     conf.keep_labels = None;
     conf.drop_labels = vec!["host".into()];
     conf.metrics.push(MetricRule {
-        input: "a".into(),
+        match_name: "a".into(),
         labels: Some(BTreeMap::from([(
             "instance".into(),
-            LabelPath::One("host".into()),
+            LabelPath::Single("host".into()),
         )])),
         ..Default::default()
     });
@@ -374,10 +553,10 @@ fn per_metric_time_field_and_native_record_time() {
     conf.time_format = Some("%Y-%m-%d %H:%M:%S%.f".into());
     conf.time_zone = Some("+08:00".into());
     conf.metrics.push(MetricRule {
-        input: "a".into(),
-        name: Some("renamed".into()),
-        value: Some("/sample/value".into()),
-        time: Some("when".into()),
+        match_name: "a".into(),
+        output_name: Some("renamed".into()),
+        value_field: Some("/sample/value".into()),
+        time_field: Some("when".into()),
         help: Some("description".into()),
         ..Default::default()
     });
@@ -542,7 +721,7 @@ fn compatibility_rules_cover_all_fifteen_business_metrics() {
     assert!(
         conf.metrics
             .iter()
-            .all(|rule| !rule.name.as_deref().unwrap().contains("cpu_usage"))
+            .all(|rule| !rule.output_name.as_deref().unwrap().contains("cpu_usage"))
     );
 }
 
@@ -645,6 +824,12 @@ fn data_record_mapping_reads_first_duplicate_field() {
     record.append(DataField::from_chars("__name__", "load"));
     record.append(DataField::from_float("values", 1.25));
     record.append(DataField::from_bool("up", true));
+    record.append(DataField::from_bool("up", false));
+    let auto = Mapper::new(&VictoriaMetric::default()).unwrap();
+    assert_eq!(
+        first_data_record_update(&auto, &record).labels["up"],
+        "true"
+    );
     let mut nested = ObjectValue::new();
     nested.insert("value", DataField::from_int("value", 3));
     record.append(DataField::from_obj("nested", nested));
@@ -659,6 +844,49 @@ fn data_record_mapping_reads_first_duplicate_field() {
     record.append(DataField::from_float("values", f64::NAN));
     record.append(DataField::from_chars("__name__", "load"));
     assert!(map_data_record(&mapper, &record).is_err());
+}
+
+#[test]
+fn late_gauge_is_ignored_while_late_counter_still_accumulates() {
+    for (kind, late_value, untimed_value) in [
+        (MetricKind::Gauge, 3.0, 3.0),
+        (MetricKind::Counter, 8.0, 10.0),
+    ] {
+        let mut sample = update(&timed(), json!({"__name__":"a","values":3,"ts":2000}));
+        sample.kind = kind;
+        let sink = make_sink(timed());
+        let store = &sink.runtime().unwrap().metric_store;
+        for (ts, value, expected) in [
+            (Some(2000), 3.0, 3.0),
+            (Some(1000), 5.0, late_value),
+            (None, 2.0, untimed_value),
+            (
+                Some(2000),
+                4.0,
+                if kind == MetricKind::Gauge { 4.0 } else { 14.0 },
+            ),
+            (
+                Some(3000),
+                6.0,
+                if kind == MetricKind::Gauge { 6.0 } else { 20.0 },
+            ),
+        ] {
+            sample.timestamp = ts;
+            sample.value = value;
+            store
+                .lock()
+                .unwrap()
+                .apply(std::slice::from_ref(&sample))
+                .unwrap();
+            let snapshot = snapshots(&sink);
+            assert_eq!(snapshot[0].value, expected, "{kind:?} {ts:?}");
+            assert_eq!(
+                snapshot[0].timestamp,
+                Some(if ts == Some(3000) { 3000 } else { 2000 }),
+                "{kind:?} {ts:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -772,10 +1000,10 @@ async fn rules_allow_separate_shapes_and_emit_for_each_matching_rule() {
     let conf = spec(json!({
         "mapping": "rules",
         "metrics": [
-            {"match": {"/a": 1, "/b": 2}, "name": "requests_total",
-             "value": "/left", "type": "counter", "labels": {"a": "/a", "b": "/b"}},
-            {"match": {"/c": 1, "/d": 1}, "name": "requests_total",
-             "value": "/right", "type": "counter", "labels": {"c": "/c", "d": "/d"}}
+            {"match_fields": {"/a": 1, "/b": 2}, "output_name": "requests_total",
+             "value_field": "/left", "type": "counter", "labels": {"a": "/a", "b": "/b"}},
+            {"match_fields": {"/c": 1, "/d": 1}, "output_name": "requests_total",
+             "value_field": "/right", "type": "counter", "labels": {"c": "/c", "d": "/d"}}
         ]
     }));
     let mut sink = make_sink(VictoriaMetric::from_params(&conf.params).unwrap());
@@ -975,6 +1203,7 @@ async fn successful_flush_repeats_the_current_snapshot_and_preserves_query() {
         &runtime.metric_store,
         &runtime.http_client,
         &SharedSinkConfig::from(&conf),
+        &runtime.flush_progress,
     )
     .await
     .unwrap();
@@ -983,6 +1212,7 @@ async fn successful_flush_repeats_the_current_snapshot_and_preserves_query() {
         &runtime.metric_store,
         &runtime.http_client,
         &SharedSinkConfig::from(&conf),
+        &runtime.flush_progress,
     )
     .await
     .unwrap();
@@ -1004,6 +1234,7 @@ async fn successful_flush_repeats_the_current_snapshot_and_preserves_query() {
         &runtime.metric_store,
         &runtime.http_client,
         &SharedSinkConfig::from(&conf),
+        &runtime.flush_progress,
     )
     .await
     .unwrap();
@@ -1034,6 +1265,7 @@ async fn http_failures_keep_registry_state_for_retry() {
         &runtime.metric_store,
         &runtime.http_client,
         &SharedSinkConfig::from(&conf),
+        &runtime.flush_progress,
     )
     .await
     .unwrap_err();
@@ -1051,6 +1283,7 @@ async fn http_failures_keep_registry_state_for_retry() {
         &runtime.metric_store,
         &runtime.http_client,
         &SharedSinkConfig::from(&conf),
+        &runtime.flush_progress,
     )
     .await
     .unwrap();
@@ -1078,10 +1311,16 @@ async fn in_flight_http_success_does_not_delete_new_writes() {
         .unwrap();
     let metric_store = sink.runtime().unwrap().metric_store.clone();
     let client = sink.runtime().unwrap().http_client.clone();
-    let sending =
-        tokio::spawn(
-            async move { flush(&metric_store, &client, &SharedSinkConfig::from(&conf)).await },
-        );
+    let flush_progress = sink.runtime().unwrap().flush_progress.clone();
+    let sending = tokio::spawn(async move {
+        flush(
+            &metric_store,
+            &client,
+            &SharedSinkConfig::from(&conf),
+            &flush_progress,
+        )
+        .await
+    });
     tokio::time::timeout(Duration::from_secs(2), async {
         while sent.calls_async().await == 0 {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1095,6 +1334,23 @@ async fn in_flight_http_success_does_not_delete_new_writes() {
     sending.await.unwrap().unwrap();
     assert_eq!(snapshots(&sink).len(), 1);
     assert_eq!(snapshots(&sink)[0].timestamp, Some(2));
+    sent.delete_async().await;
+    let pending = server
+        .mock_async(|when, then| {
+            when.path("/metrics").body_includes("a 2 2\n");
+            then.status(204);
+        })
+        .await;
+    let runtime = sink.runtime().unwrap();
+    flush(
+        &runtime.metric_store,
+        &runtime.http_client,
+        &runtime.transport_config,
+        &runtime.flush_progress,
+    )
+    .await
+    .unwrap();
+    pending.assert_calls_async(1).await;
 }
 
 #[tokio::test]
@@ -1175,6 +1431,7 @@ async fn request_timeout_keeps_samples_and_final_stop_is_bounded() {
             &runtime.metric_store,
             &runtime.http_client,
             &SharedSinkConfig::from(&conf),
+            &runtime.flush_progress,
         )
         .await
         .is_err()
@@ -1229,4 +1486,231 @@ async fn periodic_worker_retries_registry_snapshot_after_failure() {
     .unwrap();
     assert_eq!(snapshots(&sink).len(), 1);
     sink.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_flush_omits_event_timestamp_after_successful_push() {
+    let server = httpmock::MockServer::start_async().await;
+    let first = server
+        .mock_async(|when, then| {
+            when.path("/metrics").body_includes("a 1 1000\n");
+            then.status(204);
+        })
+        .await;
+    let conf = VictoriaMetric {
+        endpoint: server.base_url(),
+        api_path: "/metrics".into(),
+        ..timed()
+    };
+    let mut sink = make_sink(conf.clone());
+    sink.sink_str(r#"{"__name__":"a","values":1,"ts":1000}"#)
+        .await
+        .unwrap();
+    let metric_store = sink.runtime().unwrap().metric_store.clone();
+    let client = sink.runtime().unwrap().http_client.clone();
+    let flush_progress = sink.runtime().unwrap().flush_progress.clone();
+    flush(
+        &metric_store,
+        &client,
+        &SharedSinkConfig::from(&conf),
+        &flush_progress,
+    )
+    .await
+    .unwrap();
+    first.assert_calls_async(1).await;
+    first.delete_async().await;
+    let idle = server
+        .mock_async(|when, then| {
+            when.path("/metrics").body_includes("a 1\n");
+            then.status(204);
+        })
+        .await;
+    flush(
+        &metric_store,
+        &client,
+        &SharedSinkConfig::from(&conf),
+        &flush_progress,
+    )
+    .await
+    .unwrap();
+    idle.assert_calls_async(1).await;
+    assert_eq!(snapshots(&sink)[0].timestamp, Some(1000));
+    sink.sink_str(r#"{"__name__":"a","values":2,"ts":2000}"#)
+        .await
+        .unwrap();
+    idle.delete_async().await;
+    let updated = server
+        .mock_async(|when, then| {
+            when.path("/metrics").body_includes("a 2 2000\n");
+            then.status(204);
+        })
+        .await;
+    flush(
+        &metric_store,
+        &client,
+        &SharedSinkConfig::from(&conf),
+        &flush_progress,
+    )
+    .await
+    .unwrap();
+    updated.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn idle_series_omits_timestamp_while_updated_series_keeps_event_time() {
+    let server = httpmock::MockServer::start_async().await;
+    let first = server
+        .mock_async(|when, then| {
+            when.path("/metrics");
+            then.status(204);
+        })
+        .await;
+    let conf = VictoriaMetric {
+        endpoint: server.base_url(),
+        api_path: "/metrics".into(),
+        ..timed()
+    };
+    let mut sink = make_sink(conf.clone());
+    sink.sink_str(
+        r#"[{"__name__":"a","values":1,"ts":1000},{"__name__":"b","values":2,"ts":1000}]"#,
+    )
+    .await
+    .unwrap();
+    let metric_store = sink.runtime().unwrap().metric_store.clone();
+    let client = sink.runtime().unwrap().http_client.clone();
+    let flush_progress = sink.runtime().unwrap().flush_progress.clone();
+    flush(
+        &metric_store,
+        &client,
+        &SharedSinkConfig::from(&conf),
+        &flush_progress,
+    )
+    .await
+    .unwrap();
+    first.delete_async().await;
+    sink.sink_str(r#"{"__name__":"b","values":3,"ts":2000}"#)
+        .await
+        .unwrap();
+    let mixed = server
+        .mock_async(|when, then| {
+            when.path("/metrics")
+                .body_includes("a 1\n")
+                .body_includes("b 3 2000\n");
+            then.status(204);
+        })
+        .await;
+    flush(
+        &metric_store,
+        &client,
+        &SharedSinkConfig::from(&conf),
+        &flush_progress,
+    )
+    .await
+    .unwrap();
+    mixed.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn failed_idle_retry_still_sends_event_timestamp() {
+    let server = httpmock::MockServer::start_async().await;
+    let failed = server
+        .mock_async(|when, then| {
+            when.path("/metrics").body_includes("a 1 1000\n");
+            then.status(503);
+        })
+        .await;
+    let conf = VictoriaMetric {
+        endpoint: server.base_url(),
+        api_path: "/metrics".into(),
+        ..timed()
+    };
+    let mut sink = make_sink(conf.clone());
+    sink.sink_str(r#"{"__name__":"a","values":1,"ts":1000}"#)
+        .await
+        .unwrap();
+    let runtime = sink.runtime().unwrap();
+    assert!(
+        flush(
+            &runtime.metric_store,
+            &runtime.http_client,
+            &SharedSinkConfig::from(&conf),
+            &runtime.flush_progress,
+        )
+        .await
+        .is_err()
+    );
+    failed.assert_calls_async(1).await;
+    failed.delete_async().await;
+    let retry = server
+        .mock_async(|when, then| {
+            when.path("/metrics").body_includes("a 1 1000\n");
+            then.status(204);
+        })
+        .await;
+    flush(
+        &runtime.metric_store,
+        &runtime.http_client,
+        &SharedSinkConfig::from(&conf),
+        &runtime.flush_progress,
+    )
+    .await
+    .unwrap();
+    retry.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn shared_metric_store_tracks_event_timestamps_per_transport() {
+    let first_server = httpmock::MockServer::start_async().await;
+    let second_server = httpmock::MockServer::start_async().await;
+    first_server
+        .mock_async(|when, then| {
+            when.path("/metrics").body_includes("a 1 1000\n");
+            then.status(204);
+        })
+        .await;
+    second_server
+        .mock_async(|when, then| {
+            when.path("/metrics").body_includes("a 1 1000\n");
+            then.status(204);
+        })
+        .await;
+    let first_conf = VictoriaMetric {
+        endpoint: first_server.base_url(),
+        api_path: "/metrics".into(),
+        ..timed()
+    };
+    let second_conf = VictoriaMetric {
+        endpoint: second_server.base_url(),
+        api_path: "/metrics".into(),
+        ..timed()
+    };
+    let metric_store = Arc::new(SharedMetricStore::new());
+    let mut first = make_sink(first_conf.clone());
+    let first_runtime = Arc::get_mut(first.runtime.as_mut().unwrap()).unwrap();
+    first_runtime.metric_store = metric_store.clone();
+    let mut second = make_sink(second_conf.clone());
+    let second_runtime = Arc::get_mut(second.runtime.as_mut().unwrap()).unwrap();
+    second_runtime.metric_store = metric_store;
+    first
+        .sink_str(r#"{"__name__":"a","values":1,"ts":1000}"#)
+        .await
+        .unwrap();
+    let first_runtime = first.runtime().unwrap();
+    flush(
+        &first_runtime.metric_store,
+        &first_runtime.http_client,
+        &SharedSinkConfig::from(&first_conf),
+        &first_runtime.flush_progress,
+    )
+    .await
+    .unwrap();
+    let second_runtime = second.runtime().unwrap();
+    flush(
+        &second_runtime.metric_store,
+        &second_runtime.http_client,
+        &SharedSinkConfig::from(&second_conf),
+        &second_runtime.flush_progress,
+    )
+    .await
+    .unwrap();
 }

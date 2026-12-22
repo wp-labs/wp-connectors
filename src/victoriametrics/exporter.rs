@@ -16,7 +16,7 @@ use wp_connector_api::{SinkReason, SinkResult};
 use wp_model_core::model::DataRecord;
 
 use super::config::{MetricKind, VictoriaMetric, duration, invalid};
-use super::mapper::{Mapper, MetricFamilyDefinition, MetricUpdate};
+use super::mapper::{Mapper, MetricFamilyDefinition, MetricUpdate, SeriesKey};
 use crate::http_utils::join_endpoint_path;
 
 /// 按 SinkSpec.name 共享指标状态，并复用相同传输配置的运行任务。
@@ -60,6 +60,8 @@ struct SinkRuntime {
     transport_config: SharedSinkConfig,
     http_client: reqwest::Client,
     metric_store: Arc<SharedMetricStore>,
+    /// 本传输任务已成功送出的各序列更新进度；与共享指标状态分开保存。
+    flush_progress: Arc<Mutex<BTreeMap<SeriesKey, u64>>>,
     flush_task: Option<JoinHandle<()>>,
 }
 /// 可由输入处理和推送任务并发访问的指标状态。
@@ -72,10 +74,12 @@ enum SeriesValue {
     Counter(Counter),
 }
 
-/// 保存一条时间序列的当前值和样本时间。
+/// 保存一条时间序列的当前值、样本时间和更新进度。
 struct SeriesState {
     metric: SeriesValue,
     timestamp: Option<i64>,
+    /// 每次有效更新递增；flush 用它判断该序列在本传输任务上是否仍有未送出的事件时间。
+    revision: u64,
 }
 type Labels = BTreeMap<String, String>;
 
@@ -127,16 +131,35 @@ impl SeriesState {
         Ok(Self {
             metric,
             timestamp: None,
+            revision: 0,
         })
     }
 
-    /// 更新序列当前值，Counter 直接采用 Prometheus 客户端的累加行为。
+    /// 更新序列当前值。已有显式时间戳时，Gauge 忽略迟到和无时间戳更新；Counter 始终累加。
     fn apply(&mut self, metric_update: &MetricUpdate) {
         match &self.metric {
-            SeriesValue::Gauge(gauge) => gauge.set(metric_update.value),
+            SeriesValue::Gauge(gauge) => {
+                if Self::is_stale_gauge_update(self.timestamp, metric_update.timestamp) {
+                    return;
+                }
+                gauge.set(metric_update.value);
+            }
             SeriesValue::Counter(counter) => counter.inc_by(metric_update.value),
         }
-        self.timestamp = metric_update.timestamp;
+        // Counter 的迟到增量仍累加；两类序列都只保留最大显式时间戳。
+        self.timestamp = self.timestamp.max(metric_update.timestamp);
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// 序列已有显式时间戳后，较旧或无时间戳的 Gauge 更新会拆开当前值和时间戳。
+    fn is_stale_gauge_update(current: Option<i64>, incoming: Option<i64>) -> bool {
+        match (current, incoming) {
+            (Some(current_timestamp), Some(incoming_timestamp)) => {
+                incoming_timestamp < current_timestamp
+            }
+            (Some(_), None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -199,10 +222,39 @@ impl MetricStore {
         Ok(())
     }
 
-    /// 按指标名收集快照，同一指标族可包含不同标签集合的样本。
+    /// 按指标名收集内部快照，并始终附带已保存的事件时间。
+    #[cfg(test)]
     fn gather(&self) -> Vec<MetricFamily> {
-        // 手动组装 MetricFamily，允许同一指标名下的序列拥有不同标签集合。
+        self.gather_snapshot(|_| true).0
+    }
+
+    /// 为一次 flush 收集快照。本传输任务尚未送出的更新带事件时间，空闲序列省略时间戳。
+    fn gather_for_flush(
+        &self,
+        flushed_revisions: &BTreeMap<SeriesKey, u64>,
+    ) -> (Vec<MetricFamily>, BTreeMap<SeriesKey, u64>) {
+        self.gather_snapshot(|series_key| {
+            let flushed_revision = flushed_revisions.get(series_key).copied().unwrap_or(0);
+            self.series_revision(series_key) > flushed_revision
+        })
+    }
+
+    fn series_revision(&self, series_key: &SeriesKey) -> u64 {
         self.families
+            .get(&series_key.name)
+            .and_then(|family_state| family_state.series.get(&series_key.labels))
+            .map(|series_state| series_state.revision)
+            .unwrap_or(0)
+    }
+
+    fn gather_snapshot(
+        &self,
+        include_event_timestamp: impl Fn(&SeriesKey) -> bool,
+    ) -> (Vec<MetricFamily>, BTreeMap<SeriesKey, u64>) {
+        let mut gathered_revisions = BTreeMap::new();
+        // 手动组装 MetricFamily，允许同一指标名下的序列拥有不同标签集合。
+        let families = self
+            .families
             .iter()
             .map(|(metric_name, family_state)| {
                 let mut family_snapshot = MetricFamily::default();
@@ -212,19 +264,27 @@ impl MetricStore {
                     MetricKind::Gauge => MetricType::GAUGE,
                     MetricKind::Counter => MetricType::COUNTER,
                 });
-                for series_state in family_state.series.values() {
+                for (labels, series_state) in &family_state.series {
+                    let series_key = SeriesKey {
+                        name: metric_name.clone(),
+                        labels: labels.clone(),
+                    };
+                    gathered_revisions.insert(series_key.clone(), series_state.revision);
                     let mut metric_sample = match &series_state.metric {
                         SeriesValue::Gauge(gauge) => gauge.metric(),
                         SeriesValue::Counter(counter) => counter.metric(),
                     };
-                    if let Some(timestamp_ms) = series_state.timestamp {
+                    if include_event_timestamp(&series_key)
+                        && let Some(timestamp_ms) = series_state.timestamp
+                    {
                         metric_sample.set_timestamp_ms(timestamp_ms);
                     }
                     family_snapshot.mut_metric().push(metric_sample);
                 }
                 family_snapshot
             })
-            .collect()
+            .collect();
+        (families, gathered_revisions)
     }
 }
 
@@ -282,6 +342,7 @@ impl VictoriaMetricExporter {
             transport_config,
             http_client,
             metric_store,
+            flush_progress: Arc::new(Mutex::new(BTreeMap::new())),
             flush_task: None,
         };
         runtime.start()?;
@@ -325,7 +386,7 @@ impl VictoriaMetricExporter {
         if metric_updates.is_empty() {
             return Ok(());
         }
-        // 只排序本次调用：显式时间戳按升序应用；无时间戳样本由 VM 按接收时间处理，因此排在最后。
+        // 只排序本次调用：显式时间戳按升序应用，使 Gauge 的较新值后写入；无时间戳样本排在最后。
         metric_updates.sort_by(|left, right| {
             left.timestamp
                 .is_none()
@@ -376,6 +437,7 @@ impl SinkRuntime {
         let metric_store = self.metric_store.clone();
         let http_client = self.http_client.clone();
         let transport_config = self.transport_config.clone();
+        let flush_progress = self.flush_progress.clone();
         let flush_interval = duration(transport_config.flush_secs, "flush_secs")?;
         // 推送任务持有共享指标状态和传输参数，避免与运行实例形成循环引用。
         self.flush_task = Some(tokio::spawn(async move {
@@ -385,8 +447,13 @@ impl SinkRuntime {
                 flush_timer.tick().await;
                 let mut retry_delay_secs = 1;
                 // 失败时保留指标状态；每次重试重新 gather 最新快照，退避上限为 30 秒。
-                while let Err(flush_error) =
-                    flush(&metric_store, &http_client, &transport_config).await
+                while let Err(flush_error) = flush(
+                    &metric_store,
+                    &http_client,
+                    &transport_config,
+                    &flush_progress,
+                )
+                .await
                 {
                     log::error!("VictoriaMetrics flush 失败: {flush_error}");
                     tokio::time::sleep(Duration::from_secs(retry_delay_secs)).await;
@@ -409,6 +476,7 @@ impl SinkRuntime {
                 &self.metric_store,
                 &self.http_client,
                 &self.transport_config,
+                &self.flush_progress,
             ),
         )
         .await;
@@ -431,13 +499,31 @@ async fn flush(
     metric_store: &SharedMetricStore,
     http_client: &reqwest::Client,
     transport_config: &SharedSinkConfig,
+    flush_progress: &Mutex<BTreeMap<SeriesKey, u64>>,
 ) -> SinkResult<()> {
     // gather 得到自有快照后立即释放状态锁，网络等待不会阻塞输入更新。
-    let metric_snapshot = metric_store.lock()?.gather();
+    let flushed_revisions = flush_progress
+        .lock()
+        .map_err(|_| invalid("推送进度锁不可用"))?
+        .clone();
+    let (metric_snapshot, gathered_revisions) =
+        metric_store.lock()?.gather_for_flush(&flushed_revisions);
     if metric_snapshot.is_empty() {
         return Ok(());
     }
-    push(http_client, transport_config, &metric_snapshot).await
+    push(http_client, transport_config, &metric_snapshot).await?;
+    let mut progress = flush_progress
+        .lock()
+        .map_err(|_| invalid("推送进度锁不可用"))?;
+    for (series_key, gathered_revision) in gathered_revisions {
+        progress
+            .entry(series_key)
+            .and_modify(|flushed_revision| {
+                *flushed_revision = (*flushed_revision).max(gathered_revision);
+            })
+            .or_insert(gathered_revision);
+    }
+    Ok(())
 }
 
 /// 使用 Prometheus TextEncoder 对指标快照进行编码。

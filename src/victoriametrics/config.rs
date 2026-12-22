@@ -47,7 +47,7 @@ pub enum TimeUnit {
 /// 标签值从一个字段读取，或按顺序从多个候选字段回退读取。
 pub enum LabelPath {
     /// 单个源字段路径。
-    One(String),
+    Single(String),
     /// 按顺序尝试的源字段路径列表。
     Fallback(Vec<String>),
 }
@@ -55,7 +55,7 @@ impl LabelPath {
     /// 返回候选字段路径，并保持配置中的优先顺序。
     pub(crate) fn paths(&self) -> Vec<&str> {
         match self {
-            Self::One(path) => vec![path],
+            Self::Single(path) => vec![path],
             Self::Fallback(paths) => paths.iter().map(String::as_str).collect(),
         }
     }
@@ -65,15 +65,14 @@ impl LabelPath {
 #[serde(default, deny_unknown_fields)]
 /// 将一种输入指标映射为一个 Prometheus 指标的规则。
 pub struct MetricRule {
-    /// fields 模式下用于匹配输入指标名；rules 模式使用 match 条件。
-    pub input: String,
+    /// fields 模式下用于匹配输入指标名；rules 模式使用 match_fields 条件。
+    pub match_name: String,
     /// rules 模式下按 JSON Pointer 路径和 JSON 标量值匹配记录，多个条件同时成立才命中。
-    #[serde(rename = "match")]
     pub match_fields: BTreeMap<String, serde_json::Value>,
-    /// 输出指标名；fields 模式省略时沿用 input。
-    pub name: Option<String>,
+    /// 输出指标名；fields 模式省略时沿用 match_name。
+    pub output_name: Option<String>,
     /// 数值字段路径；省略时使用全局 value_field。
-    pub value: Option<String>,
+    pub value_field: Option<String>,
     /// 输出指标类型；序列化配置键名为 type。
     #[serde(rename = "type")]
     pub kind: Option<MetricKind>,
@@ -81,10 +80,10 @@ pub struct MetricRule {
     pub help: Option<String>,
     /// 输出标签名到输入字段路径的映射。
     pub labels: Option<BTreeMap<String, LabelPath>>,
-    /// 注入旧 WParse/WFusion 兼容标签的上下文类型。
-    pub context: Option<String>,
+    /// 注入旧 WParse/WFusion 兼容标签的兼容类型。
+    pub compat: Option<String>,
     /// 此规则使用的时间字段路径；解析方式沿用全局时间配置。
-    pub time: Option<String>,
+    pub time_field: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,7 +104,7 @@ pub struct VictoriaMetric {
     pub name_field: String,
     /// 默认数值字段路径。
     pub value_field: String,
-    /// 全局时间字段路径；单条规则可用 time 覆盖字段路径。
+    /// 全局时间字段路径；单条规则可用 time_field 覆盖字段路径。
     pub time_field: Option<String>,
     /// 全局时间文本格式；未设置时按 time_unit 解析 Unix 时间戳。
     pub time_format: Option<String>,
@@ -244,7 +243,6 @@ impl VictoriaMetric {
             })
             .collect();
 
-        // 兼容旧配置中的秒数字符串；正数和范围由统一校验负责。
         for duration_parameter in ["flush_secs", "timeout_secs"] {
             if let Some(configured_value) = config_fields.get(duration_parameter).cloned() {
                 config_fields.insert(
@@ -304,7 +302,7 @@ impl VictoriaMetric {
                 return Err(invalid(format!("标签别名无效: {output_label_name}")));
             }
         }
-        // 全局时间字段作为默认来源在这里校验；规则级 time 在 Mapper 中逐条校验。
+        // 全局时间字段作为默认来源在这里校验；规则级 time_field 在 Mapper 中逐条校验。
         // 没有实际时间字段时，time_format/time_zone 不参与运行，保持忽略。
         if let Some(time_field) = self.time_field.as_deref() {
             validate_time(

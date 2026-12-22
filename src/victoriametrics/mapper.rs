@@ -2,7 +2,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeZone};
+use chrono::format::{Parsed, StrftimeItems, parse};
+use chrono::{FixedOffset, Local, TimeZone};
 use serde_json::Value;
 use wp_connector_api::SinkResult;
 use wp_model_core::model::{DataRecord, Value as FieldValue};
@@ -50,12 +51,14 @@ enum InputValue<'a> {
 }
 
 impl<'a> From<&'a Value> for InputRecord<'a> {
+    /// 将 JSON 值包装为借用输入记录。
     fn from(json_value: &'a Value) -> Self {
         Self::Json(json_value)
     }
 }
 
 impl<'a> From<&'a DataRecord> for InputRecord<'a> {
+    /// 将 DataRecord 包装为借用输入记录。
     fn from(data_record: &'a DataRecord) -> Self {
         Self::DataRecord(data_record)
     }
@@ -90,7 +93,12 @@ impl<'a> InputRecord<'a> {
                 }
             }
             Self::DataRecord(data_record) => {
+                // 与按路径查找一致，首个同名字段即使不是标量也不向后回退。
+                let mut seen = HashSet::with_capacity(data_record.items.len());
                 for data_field in &data_record.items {
+                    if !seen.insert(data_field.get_name()) {
+                        continue;
+                    }
                     visit(
                         data_field.get_name(),
                         InputValue::DataRecord(data_field.get_value()),
@@ -303,7 +311,7 @@ enum PathAccess {
 struct CompiledPath {
     /// 用户配置中的原始写法，用于错误信息和普通顶层字段读取。
     expression: String,
-    /// 统一后的比较键，用于保留字段、筛选策略和别名查找。
+    /// 统一后的比较键，用于排除标签来源、筛选策略和别名查找。
     canonical_pointer: String,
     /// 预先解析的读取方式，避免每条记录重复解析 JSON Pointer。
     access: PathAccess,
@@ -385,9 +393,9 @@ struct LabelPolicy {
     label_aliases_by_source_path: HashMap<String, String>,
 }
 impl LabelPolicy {
-    /// 编译全局标签筛选和别名配置。
+    /// 将全局标签筛选和别名配置编译成运行时使用的查找表以及编译好的路径。
     fn new(sink_config: &VictoriaMetric) -> Self {
-        // 保留路径列表供读取字段使用，同时生成集合供规则校验和别名策略做快速成员判断。
+        // 编译好的路径供读取字段使用，同时生成集合供规则校验和别名策略做快速成员判断。
         let keep_label_paths = sink_config.keep_labels.as_ref().map(|configured_paths| {
             configured_paths
                 .iter()
@@ -447,8 +455,8 @@ struct CompiledMatch {
 struct CompiledRule {
     /// rules 模式的条件列表；全部匹配才命中。
     match_conditions: Vec<CompiledMatch>,
-    /// 指标名、值和时间字段，不能再作为自动标签来源。
-    reserved_paths: HashSet<String>,
+    /// 不能作为标签来源的输入字段路径。
+    excluded_label_source_paths: HashSet<String>,
     /// 当前规则覆盖的样本值字段。
     value_path: Option<CompiledPath>,
     /// 规则级时间字段优先，全局时间字段作为默认值。
@@ -462,7 +470,7 @@ impl CompiledRule {
         sink_config: &VictoriaMetric,
         metric_rule: &MetricRule,
         label_policy: &LabelPolicy,
-        reserved_paths: HashSet<String>,
+        excluded_label_source_paths: HashSet<String>,
     ) -> Self {
         let match_conditions = metric_rule
             .match_fields
@@ -490,10 +498,10 @@ impl CompiledRule {
         });
         Self {
             match_conditions,
-            reserved_paths,
-            value_path: metric_rule.value.as_deref().map(CompiledPath::new),
+            excluded_label_source_paths,
+            value_path: metric_rule.value_field.as_deref().map(CompiledPath::new),
             timestamp_path: metric_rule
-                .time
+                .time_field
                 .as_deref()
                 .or(sink_config.time_field.as_deref())
                 .map(CompiledPath::new),
@@ -531,7 +539,9 @@ fn pointer(field_path: &str) -> String {
     if field_path.starts_with('/') {
         field_path.into()
     } else {
-        format!("/{}", field_path.replace('~', "~0").replace('/', "~1"))
+        jsonptr::PointerBuf::from_tokens([field_path])
+            .as_str()
+            .to_owned()
     }
 }
 /// 按已编译路径读取非空字符串。
@@ -551,15 +561,15 @@ fn number(input: InputRecord<'_>, field_path: &CompiledPath) -> SinkResult<f64> 
         .filter(|numeric_value| numeric_value.is_finite())
         .ok_or_else(|| invalid(format!("字段 {} 必须是有限数值", field_path.expression)))
 }
-/// 为旧 WParse/WFusion 指标生成兼容上下文标签。
-fn context_labels(compatibility_context: Option<&str>) -> BTreeMap<String, String> {
-    compatibility_context
-        .map(|compatibility_context| {
+/// 为旧 WParse/WFusion 指标生成兼容标签。
+fn compat_labels(compat: Option<&str>) -> BTreeMap<String, String> {
+    compat
+        .map(|compat| {
             BTreeMap::from([
                 ("pid".into(), std::process::id().to_string()),
                 ("instance".into(), std::process::id().to_string()),
                 ("access_type".into(), "service".into()),
-                ("access_name".into(), compatibility_context.into()),
+                ("access_name".into(), compat.into()),
             ])
         })
         .unwrap_or_default()
@@ -569,11 +579,12 @@ impl Mapper {
     /// 先校验完整配置，再预编译映射索引、路径和指标族定义，避免在每条记录上重复准备。
     pub(crate) fn new(sink_config: &VictoriaMetric) -> SinkResult<Self> {
         sink_config.validate()?;
-        Self::validate_aliases(sink_config)?;
+        Self::validate_aliases(sink_config);
 
         let label_policy = LabelPolicy::new(sink_config);
         let mut rule_index_by_input_name = HashMap::with_capacity(sink_config.metrics.len());
         let mut metric_families: BTreeMap<String, MetricFamilyDefinition> = BTreeMap::new();
+        let mut match_indices = HashMap::new();
         let mut compiled_rules = Vec::with_capacity(sink_config.metrics.len());
 
         // 先校验每条规则并登记同名指标定义，再把通过校验的字段路径编译供 map 复用。
@@ -583,12 +594,16 @@ impl Mapper {
                 metric_rule,
                 rule_index,
                 &mut rule_index_by_input_name,
-                &sink_config.metrics[..rule_index],
+                &mut match_indices,
             )?;
 
-            let reserved_paths = Self::reserved(sink_config, metric_rule);
-            Self::validate_rule(sink_config, metric_rule, &reserved_paths)?;
-            let output_metric_name = metric_rule.name.as_deref().unwrap_or(&metric_rule.input);
+            let excluded_label_source_paths =
+                Self::collect_excluded_label_source_paths(sink_config, metric_rule);
+            Self::validate_rule(sink_config, metric_rule, &excluded_label_source_paths)?;
+            let output_metric_name = metric_rule
+                .output_name
+                .as_deref()
+                .unwrap_or(&metric_rule.match_name);
             Self::record_family_definition(
                 output_metric_name,
                 metric_rule.kind.unwrap_or_default(),
@@ -599,17 +614,18 @@ impl Mapper {
                 sink_config,
                 metric_rule,
                 &label_policy,
-                reserved_paths,
+                excluded_label_source_paths,
             ));
         }
 
         let default_rule = MetricRule::default();
-        let default_reserved_paths = Self::reserved(sink_config, &default_rule);
+        let default_excluded_label_source_paths =
+            Self::collect_excluded_label_source_paths(sink_config, &default_rule);
         let compiled_default_rule = CompiledRule::new(
             sink_config,
             &default_rule,
             &label_policy,
-            default_reserved_paths,
+            default_excluded_label_source_paths,
         );
 
         Ok(Self {
@@ -624,37 +640,35 @@ impl Mapper {
         })
     }
 
-    /// 检查全局标签别名定义不会映射到相同的输出标签名。
-    fn validate_aliases(sink_config: &VictoriaMetric) -> SinkResult<()> {
+    /// 多个源字段映射到同一个输出标签名时只记日志，运行时后写入的值覆盖先前的值。
+    fn validate_aliases(sink_config: &VictoriaMetric) {
         let mut output_label_names = BTreeSet::new();
-        // keep/drop 决定运行时哪些字段进入标签；重复别名本身仍是配置冲突，不随筛选结果变化。
         for output_label_name in sink_config.label_aliases.values() {
             if !output_label_names.insert(output_label_name) {
-                return Err(invalid(format!("标签别名冲突: {output_label_name}")));
+                log::warn!("标签别名冲突: {output_label_name}");
             }
         }
-        Ok(())
     }
 
-    /// 按映射方式登记字段规则或校验通用规则条件。
+    /// fields 模式登记 match_name 索引；rules 模式校验并登记 match_fields 条件。
     fn index_rule(
         sink_config: &VictoriaMetric,
         metric_rule: &MetricRule,
         rule_index: usize,
         rule_index_by_input_name: &mut HashMap<String, usize>,
-        previous_rules: &[MetricRule],
+        match_indices: &mut HashMap<BTreeMap<String, Value>, usize>,
     ) -> SinkResult<()> {
         match sink_config.mapping {
             Mapping::Fields => {
-                // fields 用输入指标名建索引；match/context 属于 rules 配置，避免两种模式混用。
-                if !metric_rule.match_fields.is_empty() || metric_rule.context.is_some() {
-                    return Err(invalid("match/context 仅用于 rules 模式"));
+                // fields 用输入指标名建索引；另一模式的字段只记日志并忽略。
+                if !metric_rule.match_fields.is_empty() || metric_rule.compat.is_some() {
+                    log::warn!("match_fields/compat 仅用于 rules 模式");
                 }
-                if metric_rule.input.is_empty() {
-                    return Err(invalid("metrics.input 不能为空"));
+                if metric_rule.match_name.is_empty() {
+                    return Err(invalid("metrics.match_name 不能为空"));
                 }
                 if rule_index_by_input_name
-                    .insert(metric_rule.input.clone(), rule_index)
+                    .insert(metric_rule.match_name.clone(), rule_index)
                     .is_some()
                 {
                     return Err(invalid("metrics 包含重复的输入名"));
@@ -662,26 +676,45 @@ impl Mapper {
             }
             Mapping::Rules => {
                 // 一个规则的所有条件同时成立才命中；完全相同的条件组无法区分，启动时拒绝。
-                if !metric_rule.input.is_empty() {
-                    return Err(invalid("rules 模式使用 match 条件，不配置 input"));
+                if !metric_rule.match_name.is_empty() {
+                    log::warn!("rules 模式使用 match_fields 条件，不配置 match_name");
                 }
                 if metric_rule.match_fields.is_empty() {
-                    return Err(invalid("rules 项至少需要一个 match 条件"));
+                    return Err(invalid("rules 项至少需要一个 match_fields 条件"));
                 }
+                // 字段名和等价 JSON Pointer 共用比较键，防止同一条件重复计数。
+                let mut conditions = BTreeMap::new();
                 for (match_path, expected_value) in &metric_rule.match_fields {
                     if !path_valid(match_path) {
-                        return Err(invalid(format!("rules.match 路径无效: {match_path}")));
+                        return Err(invalid(format!(
+                            "rules.match_fields 路径无效: {match_path}"
+                        )));
                     }
                     if expected_value.is_object() || expected_value.is_array() {
-                        return Err(invalid("rules.match 值必须是 JSON 标量"));
+                        return Err(invalid("rules.match_fields 值必须是 JSON 标量"));
+                    }
+                    let path = pointer(match_path);
+                    if conditions
+                        .insert(path.clone(), expected_value.clone())
+                        .is_some()
+                    {
+                        return Err(invalid(format!(
+                            "victoriametrics.metrics[{rule_index}].match_fields 中多个字段指向 {path}，请只保留一种写法（下标从 0 开始）"
+                        )));
                     }
                 }
-                if previous_rules
-                    .iter()
-                    .any(|previous_rule| previous_rule.match_fields == metric_rule.match_fields)
-                {
-                    return Err(invalid("rules 项包含完全相同的 match 条件"));
+                if let Some(previous) = match_indices.get(&conditions) {
+                    let keys = conditions.keys().cloned().collect::<Vec<_>>().join(", ");
+                    return Err(invalid(format!(
+                        "victoriametrics.metrics[{rule_index}].match_fields（{}）与 metrics[{previous}].match_fields（{}）条件重复，规范化路径 [{keys}]，请合并或修改规则（下标从 0 开始）",
+                        metric_rule.output_name.as_deref().unwrap_or_default(),
+                        sink_config.metrics[*previous]
+                            .output_name
+                            .as_deref()
+                            .unwrap_or_default()
+                    )));
                 }
+                match_indices.insert(conditions, rule_index);
             }
         }
         Ok(())
@@ -691,30 +724,38 @@ impl Mapper {
     fn validate_rule(
         sink_config: &VictoriaMetric,
         metric_rule: &MetricRule,
-        reserved_label_paths: &HashSet<String>,
+        excluded_label_source_paths: &HashSet<String>,
     ) -> SinkResult<()> {
         // rules 的输出定义必须完整；fields 可以从输入名和全局 value_field 使用默认值。
         if sink_config.mapping == Mapping::Rules
-            && (metric_rule.name.is_none()
-                || metric_rule.value.is_none()
+            && (metric_rule.output_name.is_none()
+                || metric_rule.value_field.is_none()
                 || metric_rule.kind.is_none())
         {
-            return Err(invalid("rules 项必须给出 name/value/type"));
+            return Err(invalid("rules 项必须给出 output_name/value_field/type"));
         }
-        let output_metric_name = metric_rule.name.as_deref().unwrap_or(&metric_rule.input);
+        let output_metric_name = metric_rule
+            .output_name
+            .as_deref()
+            .unwrap_or(&metric_rule.match_name);
         if !metric_name_valid(output_metric_name) {
             return Err(invalid(format!("指标名无效: {output_metric_name}")));
         }
-        if let Some(compatibility_context) = &metric_rule.context
-            && !matches!(compatibility_context.as_str(), "warp-parse" | "warp-fusion")
+        if sink_config.mapping == Mapping::Rules
+            && let Some(compat) = &metric_rule.compat
+            && !matches!(compat.as_str(), "warp-parse" | "warp-fusion")
         {
-            return Err(invalid("context 暂时只支持 warp-parse 或 warp-fusion"));
+            return Err(invalid("compat 暂时只支持 warp-parse 或 warp-fusion"));
         }
 
-        let compatibility_labels = context_labels(metric_rule.context.as_deref());
-        // 按每条规则最终生效的时间字段校验；规则级 time 覆盖全局 time_field。
+        let compat_labels = if sink_config.mapping == Mapping::Rules {
+            compat_labels(metric_rule.compat.as_deref())
+        } else {
+            BTreeMap::new()
+        };
+        // 按每条规则最终生效的时间字段校验；规则级 time_field 覆盖全局 time_field。
         let timestamp_field_path = metric_rule
-            .time
+            .time_field
             .as_deref()
             .or(sink_config.time_field.as_deref());
         if let Some(timestamp_field_path) = timestamp_field_path {
@@ -724,19 +765,19 @@ impl Mapper {
                 sink_config.time_zone.as_deref(),
             )?;
         }
-        if let Some(sample_value_path) = &metric_rule.value
+        if let Some(sample_value_path) = &metric_rule.value_field
             && !path_valid(sample_value_path)
         {
-            return Err(invalid("指标 value 路径无效"));
+            return Err(invalid("指标 value_field 路径无效"));
         }
 
         if let Some(label_mappings) = &metric_rule.labels {
             for (output_label_name, lab_value) in label_mappings {
                 if !label_name_valid(output_label_name)
-                    || compatibility_labels.contains_key(output_label_name)
+                    || compat_labels.contains_key(output_label_name)
                 {
                     return Err(invalid(format!(
-                        "标签名无效或与 context 冲突: {output_label_name}"
+                        "标签名无效或与 compat 冲突: {output_label_name}"
                     )));
                 }
                 if lab_value.paths().is_empty() {
@@ -744,7 +785,7 @@ impl Mapper {
                 }
                 for source_path in lab_value.paths() {
                     if !path_valid(source_path)
-                        || reserved_label_paths.contains(&pointer(source_path))
+                        || excluded_label_source_paths.contains(&pointer(source_path))
                     {
                         return Err(invalid(format!(
                             "标签源路径无效或属于保留字段: {source_path}"
@@ -779,35 +820,38 @@ impl Mapper {
         Ok(())
     }
 
-    /// 收集指标名、指标值和时间字段路径；这些字段不能作为标签来源。
-    fn reserved(sink_config: &VictoriaMetric, metric_rule: &MetricRule) -> HashSet<String> {
-        let mut reserved_paths = HashSet::new();
+    /// 收集不能作为标签来源的输入字段路径。
+    fn collect_excluded_label_source_paths(
+        sink_config: &VictoriaMetric,
+        metric_rule: &MetricRule,
+    ) -> HashSet<String> {
+        let mut excluded_label_source_paths = HashSet::new();
         // fields 的指标名/全局值字段，加上规则值和时间字段，都属于样本元数据而非标签。
         if sink_config.mapping == Mapping::Fields {
-            reserved_paths.insert(pointer(&sink_config.name_field));
-            reserved_paths.insert(pointer(&sink_config.value_field));
+            excluded_label_source_paths.insert(pointer(&sink_config.name_field));
+            excluded_label_source_paths.insert(pointer(&sink_config.value_field));
         }
-        reserved_paths.extend(
+        excluded_label_source_paths.extend(
             metric_rule
-                .value
+                .value_field
                 .as_ref()
                 .map(|field_path| pointer(field_path)),
         );
-        reserved_paths.extend(
+        excluded_label_source_paths.extend(
             metric_rule
-                .time
+                .time_field
                 .as_ref()
                 .map(|field_path| pointer(field_path)),
         );
-        reserved_paths.extend(
+        excluded_label_source_paths.extend(
             sink_config
                 .time_field
                 .as_ref()
                 .map(|field_path| pointer(field_path)),
         );
 
-        // rules.match 路径不排除，匹配字段也可以作为业务标签。
-        reserved_paths
+        // rules.match_fields 路径不排除，匹配字段也可以作为业务标签。
+        excluded_label_source_paths
     }
     /// 将一条借用的 JSON 或 DataRecord 映射为零条或多条指标更新。
     /// fields 模式最多映射一条；rules 模式为所有命中规则分别映射一条。
@@ -867,7 +911,7 @@ impl Mapper {
             },
         );
         let output_metric_name = metric_rule
-            .name
+            .output_name
             .as_deref()
             .or(input_metric_name)
             .ok_or_else(|| invalid("指标输出名缺失"))?;
@@ -921,15 +965,17 @@ impl Mapper {
                 self.map_automatic_labels(input_record, compiled_metric_rule, &mut output_labels)?
             }
         }
-        // 兼容 context 标签在输入标签映射完成后注入。
-        for (context_label_name, context_label_value) in
-            context_labels(metric_rule.context.as_deref())
-        {
-            if output_labels
-                .insert(context_label_name.clone(), context_label_value)
-                .is_some()
+        // 兼容标签在输入标签映射完成后注入；fields 模式忽略 compat。
+        if self.sink_config.mapping == Mapping::Rules {
+            for (compat_label_name, compat_label_value) in
+                compat_labels(metric_rule.compat.as_deref())
             {
-                return Err(invalid(format!("context 标签冲突: {context_label_name}")));
+                if output_labels
+                    .insert(compat_label_name.clone(), compat_label_value)
+                    .is_some()
+                {
+                    return Err(invalid(format!("compat 标签冲突: {compat_label_name}")));
+                }
             }
         }
         Ok(output_labels)
@@ -968,7 +1014,7 @@ impl Mapper {
     ) -> SinkResult<()> {
         for source_path in keep_label_paths {
             if compiled_metric_rule
-                .reserved_paths
+                .excluded_label_source_paths
                 .contains(&source_path.canonical_pointer)
                 || !self.label_policy.eligible(&source_path.canonical_pointer)
             {
@@ -1002,7 +1048,7 @@ impl Mapper {
             }
             let canonical_path = pointer(field_name);
             if compiled_metric_rule
-                .reserved_paths
+                .excluded_label_source_paths
                 .contains(&canonical_path)
                 || !self.label_policy.eligible(&canonical_path)
             {
@@ -1022,13 +1068,18 @@ impl Mapper {
             .unwrap_or(fallback)
     }
 
-    /// 转换标量标签值，并检查两个源字段是否映射到了同一输出标签名。
+    /// 按最终输出名检查保留前缀，其余名称语法在创建序列时由 Prometheus 校验。
     fn insert_label_value(
         output_labels: &mut BTreeMap<String, String>,
         output_label_name: &str,
         source_name: &str,
         input_value: InputValue<'_>,
     ) -> SinkResult<()> {
+        if output_label_name.starts_with("__") {
+            return Err(invalid(format!(
+                "标签源 {source_name} 映射到 Prometheus 保留名称 {output_label_name}，请配置 label_aliases 或 drop_labels"
+            )));
+        }
         let label_value = input_value
             .scalar()
             .ok_or_else(|| invalid(format!("标签 {source_name} 必须是标量")))?;
@@ -1099,11 +1150,26 @@ impl Mapper {
 
     /// 按配置格式解析时间；优先使用输入中的偏移，其次使用配置时区或机器本地时区。
     fn parse_formatted_time(&self, timestamp_text: &str, time_format: &str) -> SinkResult<i64> {
-        if let Ok(offset_datetime) = DateTime::parse_from_str(timestamp_text, time_format) {
-            return Ok(offset_datetime.timestamp_millis());
+        // 只解析一次。出现显式偏移时必须通过 Chrono 的范围校验，不能回退为本地时间。
+        let mut parsed = Parsed::new();
+        parse(&mut parsed, timestamp_text, StrftimeItems::new(time_format)).map_err(|error| {
+            invalid(format!(
+                "时间解析失败（time_format={time_format}）: {error}"
+            ))
+        })?;
+        if parsed.offset().is_some() || parsed.timestamp().is_some() {
+            return parsed
+                .to_datetime()
+                .map(|datetime| datetime.timestamp_millis())
+                .map_err(|error| {
+                    invalid(format!(
+                        "时间或时区偏移无效（time_format={time_format}）: {error}"
+                    ))
+                });
         }
 
-        let local_datetime = NaiveDateTime::parse_from_str(timestamp_text, time_format)
+        let local_datetime = parsed
+            .to_naive_datetime_with_offset(0)
             .map_err(|error| invalid(format!("时间解析失败: {error}")))?;
         // 夏令时不存在或重复的本地时刻无法唯一转换，直接返回错误。
         if let Some(time_zone) = self.sink_config.time_zone.as_deref() {
