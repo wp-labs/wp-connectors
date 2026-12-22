@@ -12,7 +12,7 @@ use wp_model_core::model::Value;
 
 use super::metrics::IntoOptField; // 使 .opt() 可见
 use super::metrics::{
-    cpu_usage_stat, memory_usage_stat, parse_all_stat, receive_data_stat, sink_stat,
+    cpu_usage_stat, memory_usage_stat, parse_all_stat, privacy_stat, receive_data_stat, sink_stat,
 };
 use orion_exp::ValueGet0; // 使 .get_value() 可见
 
@@ -44,6 +44,9 @@ impl wp_connector_api::AsyncRecordSink for PrometheusExporter {
                 }
                 "Sink" => {
                     sink_stat(data);
+                }
+                "Privacy" => {
+                    privacy_stat(data);
                 }
                 _ => {}
             }

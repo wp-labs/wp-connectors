@@ -580,10 +580,23 @@ fn per_metric_time_field_and_native_record_time() {
 }
 
 #[test]
-fn compatibility_rules_cover_all_fifteen_business_metrics() {
+fn compatibility_rules_cover_all_business_metrics() {
     let conf = rules();
-    assert_eq!(conf.metrics.len(), 15);
+    assert_eq!(conf.metrics.len(), 17);
     let mapper = Mapper::new(&conf).unwrap();
+    for name in ["oml_privacy_handled_total", "oml_privacy_fragments_total"] {
+        let input = json!({"stage":"Privacy","name":name,"total":4,"wp_oml_name":"demo",
+            "op":"mask_text","kind":"email","outcome":"ok","reason":"none","tenant_id":"t1"});
+        let sample = first_update(&mapper, &input);
+        assert_eq!(sample.name, name);
+        assert_eq!(sample.kind, MetricKind::Counter);
+        assert_eq!(sample.value, 4.0);
+        assert_eq!(sample.labels["oml_name"], "demo");
+        assert_eq!(sample.labels["tenant_id"], "t1");
+        let handled = name == "oml_privacy_handled_total";
+        assert_eq!(sample.labels.contains_key("reason"), handled);
+        assert_eq!(sample.labels.contains_key("outcome"), handled);
+    }
     let cases = [
         (
             "Pick",

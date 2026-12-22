@@ -9,7 +9,7 @@
 迁移旧配置时，仅替换 `[[metrics]]` 中的规则键。将 `input` 或 `input_name` 改为 `match_name`，`name` 改为 `output_name`，`match` 改为 `match_fields`，`value` 和 `time` 分别改为 `value_field` 和 `time_field`。保留原始数据字段名，例如 `value_field = "value"` 仍读取记录中的 `value`。
 
 - `fields.toml`：通用字段输入，默认 Gauge，requests 显式声明为 Counter。
-- `monitoring.toml`：WParse 3 项和 WFusion 12 项兼容规则，用 JSON Pointer `match_fields` 映射旧 stage/name 配对。
+- `monitoring.toml`：WParse 5 项（含两项 OML 隐私计数器）和 WFusion 12 项兼容规则，用 JSON Pointer `match_fields` 映射旧 stage/name 配对。
 
 ## 配置与输入校验
 

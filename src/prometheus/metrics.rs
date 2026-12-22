@@ -34,6 +34,10 @@ use wp_model_core::model::Value;
 
 // ------------- metrics helpers -------------
 
+/// 隐私指标名（与 VM 导出端、`wp-motor` 的记录名保持一致）。
+pub const PRIVACY_HANDLED_METRIC: &str = "oml_privacy_handled_total";
+pub const PRIVACY_FRAGMENTS_METRIC: &str = "oml_privacy_fragments_total";
+
 pub(crate) fn cpu_usage_stat(data: &DataRecord, system: &mut System) {
     let (values, usage) = cpu_usage_values(data, system);
     CPU_USAGE.with_label_values(&values.values()).set(usage);
@@ -171,6 +175,8 @@ generate_metrics!(MemoryMetrics; pid);
 generate_metrics!(RecvMetrics; pid, source_type, source_name);
 generate_metrics!(ParseAllMetrics; pid, package_name, rule_name);
 generate_metrics!(SinkMetrics; pid, sink_group, sink_name);
+generate_metrics!(PrivacyMetrics; pid, oml_name, op, kind, outcome, reason);
+generate_metrics!(PrivacyFragmentsMetrics; pid, oml_name, op, kind);
 
 lazy_static! {
     pub static ref PID: String = sysinfo::get_current_pid()
@@ -203,4 +209,65 @@ lazy_static! {
         &MemoryMetrics::labels()
     )
     .expect("register wparse_memory_usage fail");
+    /// OML 隐私算子安全处理的数据条数（mask / mask_text / hash / tokenize）。
+    pub static ref PRIVACY_HANDLED: IntCounterVec = register_int_counter_vec!(
+        PRIVACY_HANDLED_METRIC,
+        "Number of values safely handled by OML privacy operators.",
+        &PrivacyMetrics::labels()
+    )
+    .expect("register oml_privacy_handled_total fail");
+    /// 实际抹掉的敏感片段数（仅 mask_text 有意义）。
+    pub static ref PRIVACY_FRAGMENTS: IntCounterVec = register_int_counter_vec!(
+        PRIVACY_FRAGMENTS_METRIC,
+        "Number of sensitive fragments actually masked by OML privacy operators.",
+        &PrivacyFragmentsMetrics::labels()
+    )
+    .expect("register oml_privacy_fragments_total fail");
+}
+
+fn record_count(data: &DataRecord) -> u64 {
+    match data.get2("total").opt().get_value() {
+        Some(Value::Int(n)) if *n > 0 => *n as u64,
+        _ => 0,
+    }
+}
+
+fn text_field(data: &DataRecord, name: &str) -> String {
+    match data.get2(name).opt().get_value() {
+        Some(Value::Chars(v)) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// OML 隐私统计：按统计记录的 `name` 分发到两个指标族（与 VM 导出端同语义）。
+pub fn privacy_stat(data: &DataRecord) {
+    let name = text_field(data, "name");
+    let count = record_count(data);
+    match name.as_str() {
+        PRIVACY_HANDLED_METRIC => {
+            let mut values = PrivacyMetrics::new();
+            values.oml_name = text_field(data, "wp_oml_name");
+            values.op = text_field(data, "op");
+            values.kind = text_field(data, "kind");
+            values.outcome = text_field(data, "outcome");
+            values.reason = text_field(data, "reason");
+            if values.is_valid() {
+                PRIVACY_HANDLED
+                    .with_label_values(&values.values())
+                    .inc_by(count);
+            }
+        }
+        PRIVACY_FRAGMENTS_METRIC => {
+            let mut values = PrivacyFragmentsMetrics::new();
+            values.oml_name = text_field(data, "wp_oml_name");
+            values.op = text_field(data, "op");
+            values.kind = text_field(data, "kind");
+            if values.is_valid() {
+                PRIVACY_FRAGMENTS
+                    .with_label_values(&values.values())
+                    .inc_by(count);
+            }
+        }
+        _ => {}
+    }
 }

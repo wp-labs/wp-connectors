@@ -5,6 +5,58 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-12-02
+
+### Removed
+
+- **破坏性：UDP Sink 已迁至 `wp-core-connectors`**（`kind = "udp"` / `UdpFactory`）。本仓库删除 `udp` feature、`src/udp/` 与可选依赖 `socket2`；调用方请改为注册 `wp_core_connectors::sinks::udp::UdpFactory`，配置项与原来基本一致（新增 `fmt` / `send_buffer_size`）。
+
+## [0.26.0] - 2026-11-29
+
+### Added
+
+- **OML 脱敏统计指标**：VictoriaMetrics / Prometheus 导出端新增 `oml_privacy_handled_total`
+  （标签 `oml_name`、`op`、`kind`、`outcome`、`reason`）与 `oml_privacy_fragments_total`，
+  可以直接回答「每个模型实际安全处理了多少条数据、抹掉了多少敏感片段、有没有走 fail-closed」，
+  并能在 Grafana 上对「配了但一条都没跑」的模型告警。数据由 `wp-motor` 的 monitor 以
+  `stage="Privacy"` 的统计记录推送，无需用户额外配置。
+
+### Fixed
+
+- **VictoriaMetrics 样本时间戳未生效**：导入 URL 的参数名写成了 `time_stamp`（VM 只认 `timestamp`），
+  所有样本都会落到入库时间，回填、补数和多实例时序对齐因此错位。顺带补上
+  `Content-Type: text/plain; version=0.0.4`，并在端点自带 query 参数时用 `&` 拼接（不再出现两个 `?`）。
+
+## [0.25.0] - 2026-11-26
+
+### Added
+
+- **Kafka Source 支持 SASL_SSL**：`kafka` 特性默认开启 SSL / SASL 能力，在 source 的 `config` 里设置
+  `security.protocol`、`sasl.mechanism`、`sasl.username`、`sasl.password` 等参数即可连接带认证的集群。
+
+### Changed
+
+- Kafka 自动建 topic 失败不再中断启动，改为记录错误日志后继续消费；topic 已存在时仍按原逻辑继续。
+- `kafka` 特性现在编入 SASL，从源码构建需要本机具备 SASL 开发库（Debian/Ubuntu 为 `libsasl2-dev`）。
+
+### Fixed
+
+- Kafka 自定义参数的值中含 `=` 时（例如 base64 编码的 SASL 凭据）不再被截断。
+- Kafka 自定义参数同时作用于自动建 topic 的管理客户端，此前只作用于消费端，开启认证后建 topic 会失败。
+
+## [0.24.0] - 2026-11-08
+
+### Added
+
+- **指标新增 `tenant_id` 标签**：`wparse` 侧的 `wparse_receive_data`、`wparse_parse_all`、`wparse_send_to_sink`
+  以及 `warp-fusion` 侧的 `wf_*` 记录级指标，都会带上数据中的 `tenant_id`，多租户部署可直接在
+  VM / Grafana 上按租户拆分与聚合。
+- 数据中缺少 `tenant_id` 时标签取空串，且不再因此把这些指标判为无效，旧数据与既有看板可继续使用。
+
+### Changed
+
+- 测试依赖 `wp-connector-test-utils` 0.3 → 0.4。
+
 ## [0.23.1] - 2026-10-12
 
 ### Fixed

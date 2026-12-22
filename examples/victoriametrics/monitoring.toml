@@ -135,3 +135,21 @@ type = "counter"
 help = "Total number of alerts failed to dispatch in warp-fusion"
 labels = { tenant_id = "tenant_id" }
 compat = "warp-fusion"
+
+[[metrics]]
+match_fields = { "/stage" = "Privacy", "/name" = "oml_privacy_handled_total" }
+output_name = "oml_privacy_handled_total"
+value_field = "total"
+type = "counter"
+help = "OML 隐私算子处理次数"
+labels = { oml_name = "wp_oml_name", op = "op", kind = "kind", outcome = "outcome", reason = "reason", tenant_id = "tenant_id" }
+compat = "warp-parse"
+
+[[metrics]]
+match_fields = { "/stage" = "Privacy", "/name" = "oml_privacy_fragments_total" }
+output_name = "oml_privacy_fragments_total"
+value_field = "total"
+type = "counter"
+help = "OML 隐私算子实际遮蔽的敏感片段数"
+labels = { oml_name = "wp_oml_name", op = "op", kind = "kind", tenant_id = "tenant_id" }
+compat = "warp-parse"

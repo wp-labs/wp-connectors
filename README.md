@@ -20,12 +20,11 @@ A unified connector library for the wp-flow system, providing Source and Sink su
 | Doris | - | ✅ | `doris` |
 | Elasticsearch | - | ✅ | `elasticsearch` |
 | VictoriaLogs | - | ✅ | `victorialogs` |
-| UDP | - | ✅ | `udp` |
 | Prometheus | - | Exporter | `prometheus` |
 | VictoriaMetrics | - | Exporter | `victoriametrics` |
 | count | ✅ | ✅ | `count` (counting / testing) |
 
-> All 12 connector features are part of the `default` set; use `default-features = false` to pick them individually.
+> All 11 connector features are part of the `default` set; use `default-features = false` to pick them individually.
 > `Prometheus` / `VictoriaMetrics` register as sinks but are **metrics exporters** (no `sink.rs`; implemented in `exporter.rs`).
 > `dmdb` (Dameng, ODBC) lives in [`wp-connectors-labs`](../wp-connectors-labs); the `src/dmdb/` copy here is disabled (module and feature are commented out).
 
@@ -72,13 +71,12 @@ cargo clippy --all-targets -- -D warnings
 | `doris` | Doris Sink (HTTP Stream Load) | ✅ |
 | `elasticsearch` | Elasticsearch Sink (Bulk API) | ✅ |
 | `victorialogs` | VictoriaLogs Sink | ✅ |
-| `udp` | UDP Sink | ✅ |
 | `prometheus` | Prometheus Exporter (actix-web) | ✅ |
 | `victoriametrics` | VictoriaMetrics Exporter | ✅ |
 | `count` | Count Source / Sink (counting / testing) | ✅ |
 | `external_integration` | Integration-test gate (requires real instances) | - |
 | `external_performance` | Performance-test gate (requires real instances) | - |
-| `full` | Enable all connector features (currently **excludes** `count` / `udp`) | - |
+| `full` | Enable all connector features (currently **excludes** `count`) | - |
 
 ## Arrow / warp-fusion Integration
 
@@ -156,7 +154,6 @@ src/
 ├── doris/                 # Doris Sink (HTTP Stream Load)
 ├── elasticsearch/         # Elasticsearch Sink (Bulk API)
 ├── victorialogs/          # VictoriaLogs Sink
-├── udp/                   # UDP Sink
 ├── prometheus/            # Prometheus Exporter
 ├── victoriametrics/       # VictoriaMetrics Exporter
 ├── count/                 # Count Source/Sink (counting / testing)
@@ -226,16 +223,15 @@ wp-flow 系统的统一连接器库，提供多种数据源（Source）和数据
 | Doris | - | ✅ | `doris` |
 | Elasticsearch | - | ✅ | `elasticsearch` |
 | VictoriaLogs | - | ✅ | `victorialogs` |
-| UDP | - | ✅ | `udp` |
 | Prometheus | - | 导出器 | `prometheus` |
 | VictoriaMetrics | - | 导出器 | `victoriametrics` |
 | count | ✅ | ✅ | `count`（计数 / 测试用） |
 
-> 以上 12 个连接器特性**全部包含在 `default`** 中；用 `default-features = false` 可逐个启用。
+> 以上 11 个连接器特性**全部包含在 `default`** 中；用 `default-features = false` 可逐个启用。
 > `Prometheus` / `VictoriaMetrics` 注册为 Sink，但语义是**指标导出器**（无 `sink.rs`，实现于 `exporter.rs`）。
 > `dmdb`（达梦，ODBC）在 [`wp-connectors-labs`](../wp-connectors-labs)；本仓 `src/dmdb/` 已停用（模块与 feature 均被注释）。
 
-VictoriaMetrics 已支持 raw JSON object/对象数组和 `DataRecord`。默认 `mapping="fields"`，从 `__name__`、`values` 读取指标，按 `match_name` 匹配原指标名，省略 `output_name` 时保留原名。`mapping="rules"` 按 `match_fields` 条件匹配记录，每条命中的规则各生成一个样本，必须指定 `output_name`。每项 `[[metrics]]` 可以配置 Gauge/Counter 类型、标签和时间字段；Counter 的每条输入按增量累加。示例见 [通用配置](examples/victoriametrics/fields.toml)、[15 项 WParse/WFusion 兼容规则](examples/victoriametrics/monitoring.toml) 和 [使用说明](examples/victoriametrics/README.md)。
+VictoriaMetrics 已支持 raw JSON object/对象数组和 `DataRecord`。默认 `mapping="fields"`，从 `__name__`、`values` 读取指标，按 `match_name` 匹配原指标名，省略 `output_name` 时保留原名。`mapping="rules"` 按 `match_fields` 条件匹配记录，每条命中的规则各生成一个样本，必须指定 `output_name`。每项 `[[metrics]]` 可以配置 Gauge/Counter 类型、标签和时间字段；Counter 的每条输入按增量累加。示例见 [通用配置](examples/victoriametrics/fields.toml)、[17 项 WParse/WFusion 兼容规则](examples/victoriametrics/monitoring.toml) 和 [使用说明](examples/victoriametrics/README.md)。
 
 同名 worker 共享指标状态；不同名称独立维护状态。名称必须在进程内唯一标识逻辑 sink；跨 group 同名仍会复用。同名 sink 可以使用不同映射，也可以把同一份快照发到不同 VM 地址；传输配置相同的 worker 共用推送任务，传输配置不同时分别推送。指标状态保存当前值，按 `flush_secs` 定时 gather 并推送快照。配置了 `time_field` 时，有新更新的序列带上事件时间，空闲序列省略时间戳并由 VM 使用接收时间。失败时保留当前状态并重试；最后一个 worker 停止时执行有超时的最终推送。
 
@@ -284,13 +280,12 @@ cargo clippy --all-targets -- -D warnings
 | `doris` | Doris Sink（HTTP Stream Load） | ✅ |
 | `elasticsearch` | Elasticsearch Sink（Bulk API） | ✅ |
 | `victorialogs` | VictoriaLogs Sink | ✅ |
-| `udp` | UDP Sink | ✅ |
 | `prometheus` | Prometheus 导出器（actix-web） | ✅ |
 | `victoriametrics` | VictoriaMetrics 导出器 | ✅ |
 | `count` | Count Source/Sink（计数 / 测试用） | ✅ |
 | `external_integration` | 集成测试门控（需真实实例） | - |
 | `external_performance` | 性能测试门控（需真实实例） | - |
-| `full` | 启用全部连接器特性（当前**不含** `count` / `udp`） | - |
+| `full` | 启用全部连接器特性（当前**不含** `count`） | - |
 
 ## Arrow / warp-fusion 集成
 
@@ -360,7 +355,6 @@ src/
 ├── doris/                 # Doris Sink（HTTP Stream Load）
 ├── elasticsearch/         # Elasticsearch Sink（Bulk API）
 ├── victorialogs/          # VictoriaLogs Sink
-├── udp/                   # UDP Sink
 ├── prometheus/            # Prometheus 导出器
 ├── victoriametrics/       # VictoriaMetrics 导出器
 ├── count/                 # Count Source/Sink（计数 / 测试用）
