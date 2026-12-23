@@ -1,22 +1,9 @@
 //! 通用指标映射配置；默认值与校验由工厂和运行实例共用。
-use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::FixedOffset;
-use chrono::format::{Item, StrftimeItems};
 use serde::{Deserialize, Serialize};
 use wp_connector_api::{ParamMap, SinkReason, SinkResult};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-/// 选择通用字段映射或显式规则映射。
-pub enum Mapping {
-    /// 从配置字段中读取指标名和值。
-    #[default]
-    Fields,
-    /// 按规则中配置的 JSON Pointer 条件选择指标。
-    Rules,
-}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 /// Prometheus 指标类型。
@@ -27,68 +14,22 @@ pub enum MetricKind {
     /// 表示单调增加的累计值。
     Counter,
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-/// Unix 时间戳输入值的单位。
-pub enum TimeUnit {
-    /// 秒。
-    S,
-    /// 毫秒，也是默认单位。
-    #[default]
-    Ms,
-    /// 微秒。
-    Us,
-    /// 纳秒。
-    Ns,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-/// 标签值从一个字段读取，或按顺序从多个候选字段回退读取。
-pub enum LabelPath {
-    /// 单个源字段路径。
-    Single(String),
-    /// 按顺序尝试的源字段路径列表。
-    Fallback(Vec<String>),
-}
-impl LabelPath {
-    /// 返回候选字段路径，并保持配置中的优先顺序。
-    pub(crate) fn paths(&self) -> Vec<&str> {
-        match self {
-            Self::Single(path) => vec![path],
-            Self::Fallback(paths) => paths.iter().map(String::as_str).collect(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-/// 将一种输入指标映射为一个 Prometheus 指标的规则。
-pub struct MetricRule {
-    /// fields 模式下用于匹配输入指标名；rules 模式使用 match_fields 条件。
-    pub match_name: String,
-    /// rules 模式下按 JSON Pointer 路径和 JSON 标量值匹配记录，多个条件同时成立才命中。
-    pub match_fields: BTreeMap<String, serde_json::Value>,
-    /// 输出指标名；fields 模式省略时沿用 match_name。
-    pub output_name: Option<String>,
-    /// 数值字段路径；省略时使用全局 value_field。
-    pub value_field: Option<String>,
+/// 可选的指标类型和说明，按输入指标原名查找。
+pub struct MetricSpec {
+    /// 上游输出的指标名。
+    pub name: String,
     /// 输出指标类型；序列化配置键名为 type。
     #[serde(rename = "type")]
-    pub kind: Option<MetricKind>,
+    pub kind: MetricKind,
     /// Prometheus HELP 文本；省略时不输出 HELP 行。
     pub help: Option<String>,
-    /// 输出标签名到输入字段路径的映射。
-    pub labels: Option<BTreeMap<String, LabelPath>>,
-    /// 注入旧 WParse/WFusion 兼容标签的兼容类型。
-    pub compat: Option<String>,
-    /// 此规则使用的时间字段路径；解析方式沿用全局时间配置。
-    pub time_field: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-/// VictoriaMetrics sink 的传输、映射、标签和时间配置。
+/// VictoriaMetrics sink 的传输、映射和时间配置。
 pub struct VictoriaMetric {
     /// VictoriaMetrics 服务根地址。
     pub endpoint: String,
@@ -98,28 +39,18 @@ pub struct VictoriaMetric {
     pub flush_secs: f64,
     /// HTTP 请求和停止时最终 flush 的超时，单位为秒。
     pub timeout_secs: f64,
-    /// 输入指标映射方式。
-    pub mapping: Mapping,
-    /// fields 模式下读取输入指标名的字段路径。
+    /// 读取输入指标名的字段路径。
     pub name_field: String,
     /// 默认数值字段路径。
     pub value_field: String,
-    /// 全局时间字段路径；单条规则可用 time_field 覆盖字段路径。
+    /// Unix 毫秒时间戳字段路径。
     pub time_field: Option<String>,
-    /// 全局时间文本格式；未设置时按 time_unit 解析 Unix 时间戳。
-    pub time_format: Option<String>,
-    /// 全局 Unix 时间戳单位，默认毫秒。
-    pub time_unit: TimeUnit,
-    /// 解析无时区时间文本时使用的固定时区偏移；未配置时使用机器本地时区。
-    pub time_zone: Option<String>,
-    /// 标签白名单；省略时允许所有符合条件的标量字段。
+    /// 允许作为标签的顶层字段。省略时全部保留，空列表仅保留 instance。
     pub keep_labels: Option<Vec<String>>,
-    /// 按输入字段路径剔除标签。
+    /// 排除的顶层标签，优先于 keep_labels。instance 不受这两项限制。
     pub drop_labels: Vec<String>,
-    /// 输入标签名到 Prometheus 输出标签名的全局别名。
-    pub label_aliases: BTreeMap<String, String>,
-    /// 输入名或条件规则到指标输出定义的映射表。
-    pub metrics: Vec<MetricRule>,
+    /// 未声明的指标使用 Gauge。
+    pub metrics: Vec<MetricSpec>,
 }
 impl Default for VictoriaMetric {
     /// 返回本地 VictoriaMetrics 地址和定时推送的默认配置。
@@ -129,16 +60,11 @@ impl Default for VictoriaMetric {
             api_path: "/api/v1/import/prometheus".into(),
             flush_secs: 1.0,
             timeout_secs: 5.0,
-            mapping: Mapping::Fields,
             name_field: "__name__".into(),
             value_field: "values".into(),
             time_field: None,
-            time_format: None,
-            time_unit: TimeUnit::Ms,
-            time_zone: None,
             keep_labels: None,
             drop_labels: Vec::new(),
-            label_aliases: BTreeMap::new(),
             metrics: Vec::new(),
         }
     }
@@ -199,41 +125,6 @@ pub(crate) fn metric_name_valid(metric_name: &str) -> bool {
     )
     .is_ok()
 }
-/// 检查 Prometheus 标签名是否合法，并拒绝保留标签前缀。
-pub(crate) fn label_name_valid(label_name: &str) -> bool {
-    !label_name.starts_with("__")
-        && prometheus::core::Desc::new(
-            "validation_metric".into(),
-            "validation".into(),
-            vec![label_name.into()],
-            std::collections::HashMap::new(),
-        )
-        .is_ok()
-}
-
-/// 校验时间字段、Chrono 格式和时区配置。
-pub(crate) fn validate_time(
-    time_field_path: &str,
-    time_format: Option<&str>,
-    time_zone: Option<&str>,
-) -> SinkResult<()> {
-    if !path_valid(time_field_path) {
-        return Err(invalid("时间字段路径无效"));
-    }
-    if let Some(time_format) = time_format {
-        // time_zone 只在文本格式解析时参与 NaiveDateTime 的时区解释。
-        if let Some(time_zone) = time_zone {
-            time_zone
-                .parse::<FixedOffset>()
-                .map_err(|_| invalid("时区必须是明确的固定偏移，例如 +08:00"))?;
-        }
-        if StrftimeItems::new(time_format).any(|format_item| matches!(format_item, Item::Error)) {
-            return Err(invalid("time_format 不是有效的 Chrono 时间格式"));
-        }
-    }
-    Ok(())
-}
-
 impl VictoriaMetric {
     pub(crate) fn from_params(params: &ParamMap) -> SinkResult<Self> {
         let mut config_fields: serde_json::Map<String, serde_json::Value> = params
@@ -286,34 +177,19 @@ impl VictoriaMetric {
 
         duration(self.flush_secs, "flush_secs")?;
         duration(self.timeout_secs, "timeout_secs")?;
-        // 所有可配置路径统一检查；规则级时间路径稍后由 Mapper 按规则逐项检查。
         for field_path in [&self.name_field, &self.value_field]
             .into_iter()
-            .chain(self.keep_labels.iter().flatten())
-            .chain(&self.drop_labels)
-            .chain(self.label_aliases.keys())
+            .chain(self.time_field.iter())
         {
             if !path_valid(field_path) {
                 return Err(invalid(format!("字段路径无效: {field_path}")));
             }
         }
-        for output_label_name in self.label_aliases.values() {
-            if !label_name_valid(output_label_name) {
-                return Err(invalid(format!("标签别名无效: {output_label_name}")));
+        for field in self.keep_labels.iter().flatten().chain(&self.drop_labels) {
+            let name = field.strip_prefix('/').unwrap_or(field);
+            if name.trim().is_empty() || name.contains('/') || !path_valid(field) {
+                return Err(invalid(format!("标签过滤仅支持顶层字段: {field}")));
             }
-        }
-        // 全局时间字段作为默认来源在这里校验；规则级 time_field 在 Mapper 中逐条校验。
-        // 没有实际时间字段时，time_format/time_zone 不参与运行，保持忽略。
-        if let Some(time_field) = self.time_field.as_deref() {
-            validate_time(
-                time_field,
-                self.time_format.as_deref(),
-                self.time_zone.as_deref(),
-            )?;
-        }
-        // rules 不使用动态 name_field 回退；没有规则时不会生成任何指标，因此显式要求配置规则。
-        if self.mapping == Mapping::Rules && self.metrics.is_empty() {
-            return Err(invalid("rules 模式必须显式配置 metrics"));
         }
         Ok(())
     }
