@@ -1,4 +1,4 @@
-use super::super::config::{LabelPath, Mapping, MetricRule, TimeUnit};
+use super::super::config::MetricSpec;
 use super::super::factory::VictoriaMetricFactory;
 use super::*;
 use serde_json::json;
@@ -11,12 +11,9 @@ use wp_model_core::model::DataField;
 use wp_model_core::model::types::value::ObjectValue;
 
 fn config() -> VictoriaMetric {
-    VictoriaMetric {
-        keep_labels: Some(vec![]),
-        ..Default::default()
-    }
+    VictoriaMetric::default()
 }
-fn rules() -> VictoriaMetric {
+fn monitoring() -> VictoriaMetric {
     toml::from_str(include_str!(
         "../../examples/victoriametrics/monitoring.toml"
     ))
@@ -73,10 +70,9 @@ fn update(conf: &VictoriaMetric, value: Value) -> MetricUpdate {
 }
 fn counter() -> VictoriaMetric {
     let mut conf = config();
-    conf.metrics.push(MetricRule {
-        match_name: "requests".into(),
-        output_name: Some("http_requests_total".into()),
-        kind: Some(MetricKind::Counter),
+    conf.metrics.push(MetricSpec {
+        name: "requests".into(),
+        kind: MetricKind::Counter,
         ..Default::default()
     });
     conf
@@ -138,18 +134,19 @@ fn spec(params: Value) -> SinkSpec {
 #[test]
 fn defaults_and_factory_register_every_parameter() {
     let conf = VictoriaMetric::from_params(&ParamMap::new()).unwrap();
-    assert_eq!(conf.mapping, Mapping::Fields);
+    assert!(conf.metrics.is_empty());
     assert_eq!(
         (conf.name_field.as_str(), conf.value_field.as_str()),
         ("__name__", "values")
     );
     let def = VictoriaMetricFactory.sink_def();
     for key in [
-        "mapping",
+        "name_field",
+        "value_field",
         "metrics",
-        "time_zone",
-        "label_aliases",
+        "time_field",
         "keep_labels",
+        "drop_labels",
     ] {
         assert!(def.allow_override.contains(&key.to_string()));
     }
@@ -196,139 +193,159 @@ async fn invalid_durations_fail_validation_and_build() {
 }
 
 #[test]
-fn mapping_mode_ignores_other_mode_fields_but_requires_own_fields() {
-    let fields_with_rules_keys = json!({
-        "metrics":[{
-            "match_name":"requests",
-            "output_name":"http_requests_total",
-            "type":"counter",
-            "match_fields":{"/stage":"Pick"},
-            "compat":"warp-parse"
-        }]
-    });
-    VictoriaMetricFactory
-        .validate_spec(&spec(fields_with_rules_keys.clone()))
-        .unwrap();
-    let fields_conf = VictoriaMetric::from_params(&spec(fields_with_rules_keys).params).unwrap();
-    let sample = update(
-        &fields_conf,
-        json!({"__name__":"requests","values":3,"stage":"Pick"}),
-    );
-    assert_eq!(sample.name, "http_requests_total");
-    assert_eq!(sample.kind, MetricKind::Counter);
-    assert!(!sample.labels.contains_key("access_name"));
-    assert!(!sample.labels.contains_key("pid"));
-
-    let rules_with_match_name = json!({
-        "mapping":"rules",
-        "metrics":[{
-            "match_name":"ignored",
-            "match_fields":{"/stage":"Pick"},
-            "output_name":"wparse_receive_data",
-            "type":"counter",
-            "value_field":"total"
-        }]
-    });
-    VictoriaMetricFactory
-        .validate_spec(&spec(rules_with_match_name.clone()))
-        .unwrap();
-    let rules_conf = VictoriaMetric::from_params(&spec(rules_with_match_name).params).unwrap();
-    let sample = update(
-        &rules_conf,
-        json!({"stage":"Pick","total":3,"name":"ignored"}),
-    );
-    assert_eq!(sample.name, "wparse_receive_data");
-    assert_eq!(sample.value, 3.0);
-
-    for input in [
-        json!({"metrics":[{}]}),
-        json!({"metrics":[{"match_fields":{"/stage":"Pick"},"output_name":"n","type":"gauge"}]}),
-        json!({"mapping":"rules","metrics":[{"match_name":"a","output_name":"n","type":"gauge","value_field":"v"}]}),
-        json!({"mapping":"rules","metrics":[{"output_name":"n","type":"gauge","value_field":"v"}]}),
-    ] {
+fn legacy_mapping_keys_are_rejected() {
+    let def = VictoriaMetricFactory.sink_def();
+    assert!(!def.allow_override.iter().any(|key| key == "mapping"));
+    assert!(!def.default_params.contains_key("mapping"));
+    for mode in ["fields", "rules"] {
         assert!(
             VictoriaMetricFactory
-                .validate_spec(&spec(input.clone()))
-                .is_err(),
-            "{input}"
+                .validate_spec(&spec(json!({"mapping":mode})))
+                .is_err()
+        );
+    }
+    for key in [
+        "match_name",
+        "match_fields",
+        "output_name",
+        "value_field",
+        "time_field",
+        "labels",
+        "compat",
+    ] {
+        let params = json!({"metrics":[{"name":"load",(key):"v"}]});
+        assert!(
+            VictoriaMetricFactory.validate_spec(&spec(params)).is_err(),
+            "{key}"
         );
     }
 }
 
 #[test]
-fn equivalent_match_paths_identify_both_rules() {
-    let mut params = json!({"mapping":"rules","metrics":[
-        {"match_fields":{"stage":"x","a/b":1},"output_name":"first","value_field":"v","type":"counter"},
-        {"match_fields":{"/a~1b":1,"/stage":"x"},"output_name":"second","value_field":"v","type":"counter"}
-    ]});
-    let error = VictoriaMetricFactory
-        .validate_spec(&spec(params.clone()))
-        .unwrap_err()
-        .to_string();
-    for part in [
-        "metrics[0].match_fields",
-        "metrics[1].match_fields",
-        "first",
-        "second",
-        "/stage",
-        "/a~1b",
-    ] {
-        assert!(error.contains(part), "{error}");
+fn global_paths_and_optional_definitions_apply_to_every_sample() {
+    let conf = VictoriaMetric::from_params(
+        &spec(json!({
+            "name_field":"/metric/name","value_field":"/metric/value","time_field":"/ts",
+            "metrics":[{"name":"load","help":"当前负载"}]
+        }))
+        .params,
+    )
+    .unwrap();
+    let sample = update(
+        &conf,
+        json!({"metric":{"name":"load","value":2},"ts":123,"host":"a"}),
+    );
+    assert_eq!(sample.name, "load");
+    assert_eq!(sample.kind, MetricKind::Gauge);
+    assert_eq!(sample.help.as_deref(), Some("当前负载"));
+    assert_eq!(sample.timestamp, Some(123));
+    assert_eq!(sample.labels, BTreeMap::from([("host".into(), "a".into())]));
+}
+
+#[test]
+fn label_filters_preserve_metadata_and_apply_drop_first() {
+    let row = json!({"__name__":"load","values":1,"ts":123,"host":"a","region":"cn","extra":2,"__internal":true});
+    let mut conf = timed();
+    conf.drop_labels = vec!["__internal".into(), "/region".into()];
+    assert_eq!(update(&conf, row.clone()).labels.len(), 2);
+    conf.keep_labels = Some(
+        ["__name__", "values", "ts", "/host", "region", "missing"]
+            .map(String::from)
+            .to_vec(),
+    );
+    let sample = update(&conf, row.clone());
+    assert_eq!(sample.timestamp, Some(123));
+    assert_eq!(sample.labels, BTreeMap::from([("host".into(), "a".into())]));
+    let record = DataRecord::from(vec![
+        DataField::from_chars("__name__", "load"),
+        DataField::from_int("values", 1),
+        DataField::from_int("ts", 123),
+        DataField::from_chars("host", "a"),
+        DataField::from_chars("region", "cn"),
+        DataField::from_int("extra", 2),
+    ]);
+    assert_eq!(
+        first_data_record_update(&Mapper::new(&conf).unwrap(), &record).labels,
+        sample.labels
+    );
+    conf.keep_labels = Some(vec![]);
+    assert!(update(&conf, row).labels.is_empty());
+    let with_instance =
+        json!({"__name__":"load","values":1,"ts":123,"host":"a","instance":"12345","region":"cn"});
+    conf.keep_labels = Some(vec!["host".into()]);
+    conf.drop_labels.clear();
+    assert_eq!(
+        update(&conf, with_instance.clone()).labels,
+        BTreeMap::from([
+            ("host".into(), "a".into()),
+            ("instance".into(), "12345".into())
+        ])
+    );
+    conf.keep_labels = Some(vec![]);
+    assert_eq!(
+        update(&conf, with_instance.clone()).labels,
+        BTreeMap::from([("instance".into(), "12345".into())])
+    );
+    conf.keep_labels = Some(vec!["host".into()]);
+    for key in ["instance", "/instance"] {
+        conf.drop_labels = vec![key.into(), "host".into()];
+        assert_eq!(
+            update(&conf, with_instance.clone()).labels,
+            BTreeMap::from([("instance".into(), "12345".into())])
+        );
     }
-    params["metrics"][1]["match_fields"] = json!({"stage":"y","a/b":1});
-    VictoriaMetricFactory
-        .validate_spec(&spec(params.clone()))
-        .unwrap();
-    params["metrics"][1]["match_fields"] = json!({"stage":"x","/stage":"y"});
-    let error = VictoriaMetricFactory
-        .validate_spec(&spec(params))
-        .unwrap_err()
-        .to_string();
+    let mut conf = config();
+    conf.drop_labels = vec!["stage".into()];
+    let sample = update(
+        &conf,
+        json!({"__name__":"received","values":2,"stage":"receive","host":"a"}),
+    );
+    assert_eq!(sample.labels, BTreeMap::from([("host".into(), "a".into())]));
+    for params in [
+        json!({"keep_labels":[""]}),
+        json!({"drop_labels":["/nested/key"]}),
+    ] {
+        assert!(VictoriaMetricFactory.validate_spec(&spec(params)).is_err());
+    }
+}
+
+#[test]
+fn retired_options_and_reserved_labels_are_rejected() {
+    for (key, value) in [
+        ("time_format", json!("%s")),
+        ("time_zone", json!("+08:00")),
+        ("time_unit", json!("ms")),
+        ("label_aliases", json!({})),
+    ] {
+        assert!(
+            !VictoriaMetricFactory
+                .sink_def()
+                .allow_override
+                .iter()
+                .any(|k| k == key)
+        );
+        assert!(
+            VictoriaMetricFactory
+                .validate_spec(&spec(json!({(key): value})))
+                .is_err()
+        );
+    }
+    let mapper = Mapper::new(&config()).unwrap();
     assert!(
-        error.contains("metrics[1].match_fields") && error.contains("/stage"),
-        "{error}"
+        map_json_record(
+            &mapper,
+            &json!({"__name__":"a","values":1,"__internal":"x"})
+        )
+        .is_err()
     );
 }
 
 #[test]
-fn reserved_dynamic_labels_require_rename_or_exclusion() {
-    let row = json!({"__name__":"load","values":1,"__internal":"a"});
-    let mut conf = VictoriaMetric::default();
-    for keep in [None, Some(vec!["__internal".into()])] {
-        conf.keep_labels = keep;
-        assert!(map_json_record(&Mapper::new(&conf).unwrap(), &row).is_err());
-    }
-    conf.label_aliases
-        .insert("__internal".into(), "internal".into());
-    assert_eq!(update(&conf, row.clone()).labels["internal"], "a");
-    conf.label_aliases.clear();
-    conf.drop_labels.push("__internal".into());
-    assert!(update(&conf, row).labels.is_empty());
-}
-
-#[test]
-fn invalid_explicit_offset_never_falls_back_to_configured_zone() {
-    for (format, offset) in [("%z", "+2500"), ("%:z", "-24:00"), ("%#z", "+25")] {
-        let conf = VictoriaMetric {
-            time_format: Some(format!("%Y-%m-%d %H:%M:%S {format}")),
-            time_zone: Some("+08:00".into()),
-            ..timed()
-        };
-        let row =
-            json!({"__name__":"load","values":1,"ts":format!("2026-01-01 12:00:00 {offset}")});
-        assert!(
-            map_json_record(&Mapper::new(&conf).unwrap(), &row).is_err(),
-            "{format}"
-        );
-    }
-}
-
-#[test]
-fn fields_example_renames_matching_metric() {
+fn example_preserves_input_name() {
     let conf: VictoriaMetric =
         toml::from_str(include_str!("../../examples/victoriametrics/fields.toml")).unwrap();
     let sample = update(&conf, json!({"__name__":"requests","values":3}));
-    assert_eq!(sample.name, "http_requests_total");
+    assert_eq!(sample.name, "requests");
     assert_eq!(sample.kind, MetricKind::Counter);
     let other = update(&conf, json!({"__name__":"load","values":1}));
     assert_eq!(other.name, "load");
@@ -337,38 +354,20 @@ fn fields_example_renames_matching_metric() {
 #[test]
 fn configuration_rejects_invalid_contracts() {
     for input in [
-        json!({"metrics":[{"input_name":"a"}]}),
-        json!({"metrics":[{"match_name":"a","value":"v"}]}),
-        json!({"metrics":[{"match_name":"a","time":"ts"}]}),
-        json!({"metrics":[{"input":"a"}]}),
-        json!({"metrics":[{"match_name":"a","name":"b"}]}),
-        json!({"mapping":"auto"}),
+        json!({"metrics":[{}]}),
+        json!({"metrics":[{"name":"bad-name"}]}),
+        json!({"metrics":[{"name":"a","type":"invalid"}]}),
+        json!({"metrics":[{"name":"a"},{"name":"a","type":"counter"}]}),
         json!({"unknown":true}),
         json!({"stage_field":"stage"}),
         json!({"rule_field":"name"}),
         json!({"endpoint":"file:///tmp/metrics"}),
         json!({"api_path":""}),
         json!({"api_path":"/metrics#ignored"}),
-        json!({"mapping":"rules"}),
-        // 旧键不能静默生效，避免迁移时漏改规则。
-        json!({"mapping":"rules","metrics":[{"match":{"stage":"x"},"output_name":"n","type":"gauge","value_field":"v"}]}),
-        json!({"mapping":"rules","metrics":[{"match_fields":{"/stage":"Pick"},"output_name":"n","type":"gauge","value_field":"v","context":"warp-parse"}]}),
-        json!({"mapping":"rules","metrics":[{"match_fields":{"/stage":"Pick"},"output_name":"n","type":"gauge","value_field":"v","compatibility":"warp-parse"}]}),
-        json!({"mapping":"rules","metrics":[{"match_fields":{"/stage":"Pick"},"output_name":"n","type":"gauge","value_field":"v","compat":"other"}]}),
         json!({"time_field":"ts","time_format":"%Q","time_zone":"+08:00"}),
         json!({"time_field":"ts","time_format":"%Y-%m-%d","time_zone":"Asia/Shanghai"}),
         json!({"name_field":"/bad~2path"}),
-        json!({"metrics":[{"match_name":"a","type":"gauge","mode":"delta"}]}),
-        json!({"metrics":[{"match_name":"a","output_name":"bad-name"}]}),
-        json!({"metrics":[{"match_name":"a","labels":{"x":[]}}]}),
-        json!({"metrics":[{"match_name":"a","labels":{"x":"values"}}]}),
-        json!({"metrics":[{"match_name":"a","format":"%Y"}]}),
-        json!({"metrics":[{"match_name":"a","unit":"s"}]}),
-        json!({"metrics":[{"match_name":"a","zone":"+08:00"}]}),
-        json!({"mapping":"rules","metrics":[{"stage":"Pick","match_name":"a"}]}),
-        json!({"metrics":[{"match_name":"a"},{"match_name":"a"}]}),
-        json!({"metrics":[{"match_name":"a","output_name":"x","type":"gauge"},{"match_name":"b","output_name":"x","type":"counter"}]}),
-        json!({"metrics":[{"match_name":"a","output_name":"x","help":"one"},{"match_name":"b","output_name":"x","help":"two"}]}),
+        json!({"time_field":""}),
     ] {
         assert!(
             VictoriaMetricFactory
@@ -377,16 +376,14 @@ fn configuration_rejects_invalid_contracts() {
             "{input}"
         );
     }
-    let mut conf = rules();
+    let mut conf = monitoring();
     let duplicate = conf.metrics[0].clone();
     conf.metrics.push(duplicate);
     assert!(Mapper::new(&conf).is_err());
-    let input = json!({"metrics":[{"match_name":"a","output_name":"x","labels":{"host":"host"}},{"match_name":"b","output_name":"x","labels":{"region":"region"}}]});
-    assert!(VictoriaMetricFactory.validate_spec(&spec(input)).is_ok());
 }
 
 #[test]
-fn fields_mapping_is_explicit_and_one_record_one_sample() {
+fn one_record_produces_one_sample() {
     let conf = config();
     let value = update(
         &conf,
@@ -395,7 +392,7 @@ fn fields_mapping_is_explicit_and_one_record_one_sample() {
     assert_eq!(value.kind, MetricKind::Gauge);
     assert_eq!(value.value, 23.5);
     assert_eq!(value.timestamp, None);
-    assert!(value.labels.is_empty());
+    assert_eq!(value.labels["other"], "99");
     for object in [
         json!({"stage":"Pick","total":3}),
         json!({"__name__":"" ,"values":1}),
@@ -421,7 +418,7 @@ fn fields_mapping_is_explicit_and_one_record_one_sample() {
     let conf = counter();
     assert_eq!(
         update(&conf, json!({"__name__":"requests","values":2})).name,
-        "http_requests_total"
+        "requests"
     );
     assert_eq!(
         update(&conf, json!({"__name__":"unlisted","values":2})).kind,
@@ -430,405 +427,35 @@ fn fields_mapping_is_explicit_and_one_record_one_sample() {
 }
 
 #[test]
-fn json_pointer_labels_filter_drop_and_alias() {
-    let mut conf = config();
-    conf.name_field = "/metric/name".into();
-    conf.value_field = "/sample/value".into();
-    conf.keep_labels = Some(vec!["/host/name".into(), "region".into(), "ignored".into()]);
-    conf.drop_labels = vec!["region".into()];
-    conf.label_aliases
-        .insert("/host/name".into(), "instance".into());
-    let sample = update(
-        &conf,
-        json!({"metric":{"name":"load"},"sample":{"value":1.5},"host":{"name":"node"},"region":"west","unused":true}),
+fn timestamp_is_integer_milliseconds_for_json_and_records() {
+    let conf = timed();
+    let mapper = Mapper::new(&conf).unwrap();
+    let sample = first_update(
+        &mapper,
+        &json!({"__name__":"load","values":1,"ts":1739000000123_i64,"host":"a","nested":{"x":1}}),
     );
-    assert_eq!(
-        sample.labels,
-        BTreeMap::from([("instance".into(), "node".into())])
-    );
-    let mut conf = config();
-    conf.keep_labels = None;
-    let sample = update(
-        &conf,
-        json!({"__name__":"load","values":1,"host":"node","up":true,"nested":{"x":1},"array":[1]}),
-    );
-    assert_eq!(sample.labels.len(), 2);
-    conf.keep_labels = Some(vec!["host".into(), "up".into()]);
-    conf.label_aliases =
-        BTreeMap::from([("host".into(), "same".into()), ("up".into(), "same".into())]);
-    let sample = update(
-        &conf,
-        json!({"__name__":"load","values":1,"host":"node","up":true}),
-    );
-    assert_eq!(
-        sample.labels,
-        BTreeMap::from([("same".into(), "true".into())])
-    );
-}
-
-#[test]
-fn compat_key_injects_legacy_labels() {
-    let conf = VictoriaMetric::from_params(
-        &spec(json!({
-            "mapping": "rules",
-            "metrics": [{
-                "match_fields": {"/stage": "Pick"},
-                "output_name": "wparse_receive_data",
-                "type": "counter",
-                "value_field": "total",
-                "compat": "warp-parse"
-            }]
-        }))
-        .params,
-    )
-    .unwrap();
-    let sample = update(&conf, json!({"stage": "Pick", "total": 3}));
-    assert_eq!(sample.labels["access_name"], "warp-parse");
-    assert_eq!(sample.labels["access_type"], "service");
-    assert_eq!(sample.labels["pid"], sample.labels["instance"]);
-}
-
-#[test]
-fn explicit_label_fallback_and_compat() {
-    let mut conf = rules();
-    let input = json!({"stage":"Pick","name":"pick_stat","total":3,"wp_source_type":"kafka","wp_access_ip":"preferred","target":"fallback"});
-    let sample = update(&conf, input.clone());
-    assert_eq!(sample.labels["source_name"], "preferred");
-    assert!(!sample.labels.contains_key("tenant_id"));
-    assert_eq!(sample.labels["access_name"], "warp-parse");
-    let mut input = input;
-    input.as_object_mut().unwrap().remove("wp_access_ip");
-    assert_eq!(
-        update(&conf, input.clone()).labels["source_name"],
-        "fallback"
-    );
-    input["wp_access_ip"] = json!({"bad":"scalar"});
-    assert!(map_json_record(&Mapper::new(&conf).unwrap(), &input).is_err());
-    input.as_object_mut().unwrap().remove("wp_access_ip");
-    input.as_object_mut().unwrap().remove("target");
-    let sample_without_source_name = first_update(&Mapper::new(&conf).unwrap(), &input);
-    assert!(
-        !sample_without_source_name
-            .labels
-            .contains_key("source_name")
-    );
-    conf.metrics[0]
-        .labels
-        .as_mut()
-        .unwrap()
-        .insert("pid".into(), LabelPath::Single("host".into()));
-    assert!(Mapper::new(&conf).is_err());
-}
-
-#[test]
-fn drop_labels_excludes_explicit_label_mapping() {
-    let mut conf = config();
-    conf.keep_labels = None;
-    conf.drop_labels = vec!["host".into()];
-    conf.metrics.push(MetricRule {
-        match_name: "a".into(),
-        labels: Some(BTreeMap::from([(
-            "instance".into(),
-            LabelPath::Single("host".into()),
-        )])),
-        ..Default::default()
-    });
-    assert!(
-        update(&conf, json!({"__name__":"a","values":1,"host":"x"}))
-            .labels
-            .is_empty()
-    );
-    let mut conf = config();
-    conf.keep_labels = Some(vec!["/host".into()]);
-    conf.label_aliases.insert("host".into(), "instance".into());
-    assert_eq!(
-        update(&conf, json!({"__name__":"a","values":1,"host":"x"})).labels["instance"],
-        "x"
-    );
-}
-
-#[test]
-fn per_metric_time_field_and_native_record_time() {
-    let mut conf = config();
-    conf.time_format = Some("%Y-%m-%d %H:%M:%S%.f".into());
-    conf.time_zone = Some("+08:00".into());
-    conf.metrics.push(MetricRule {
-        match_name: "a".into(),
-        output_name: Some("renamed".into()),
-        value_field: Some("/sample/value".into()),
-        time_field: Some("when".into()),
-        help: Some("description".into()),
-        ..Default::default()
-    });
-    let mut nested = ObjectValue::new();
-    nested.insert("value", DataField::from_float("value", 2.5));
+    assert_eq!(sample.timestamp, Some(1739000000123));
+    assert_eq!(sample.labels, BTreeMap::from([("host".into(), "a".into())]));
     let mut record = DataRecord::default();
     record.append(DataField::from_chars("__name__", "a"));
-    record.append(DataField::from_obj("sample", nested));
-    record.append(DataField::from_time(
-        "when",
-        chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
-            .unwrap()
-            .and_hms_opt(8, 0, 0)
-            .unwrap(),
-    ));
-    let sample = first_data_record_update(&Mapper::new(&conf).unwrap(), &record);
-    assert_eq!(sample.name, "renamed");
-    assert_eq!(sample.value, 2.5);
-    assert_eq!(sample.timestamp, Some(1_577_836_800_000));
-    assert_eq!(sample.help.as_deref(), Some("description"));
-}
-
-#[test]
-fn compatibility_rules_cover_all_business_metrics() {
-    let conf = rules();
-    assert_eq!(conf.metrics.len(), 17);
-    let mapper = Mapper::new(&conf).unwrap();
-    for name in ["oml_privacy_handled_total", "oml_privacy_fragments_total"] {
-        let input = json!({"stage":"Privacy","name":name,"total":4,"wp_oml_name":"demo",
-            "op":"mask_text","kind":"email","outcome":"ok","reason":"none","tenant_id":"t1"});
-        let sample = first_update(&mapper, &input);
-        assert_eq!(sample.name, name);
-        assert_eq!(sample.kind, MetricKind::Counter);
-        assert_eq!(sample.value, 4.0);
-        assert_eq!(sample.labels["oml_name"], "demo");
-        assert_eq!(sample.labels["tenant_id"], "t1");
-        let handled = name == "oml_privacy_handled_total";
-        assert_eq!(sample.labels.contains_key("reason"), handled);
-        assert_eq!(sample.labels.contains_key("outcome"), handled);
-    }
-    let cases = [
-        (
-            "Pick",
-            "pick_stat",
-            "wparse_receive_data",
-            MetricKind::Counter,
-        ),
-        (
-            "Parse",
-            "parse_stat",
-            "wparse_parse_all",
-            MetricKind::Counter,
-        ),
-        (
-            "Sink",
-            "sink_stat",
-            "wparse_send_to_sink",
-            MetricKind::Counter,
-        ),
-        (
-            "Receiver",
-            "rows_total",
-            "wf_receive_total",
-            MetricKind::Counter,
-        ),
-        (
-            "Router",
-            "route_errors_total",
-            "wf_route_errors_total",
-            MetricKind::Counter,
-        ),
-        ("Window", "rows", "wf_window_rows_total", MetricKind::Gauge),
-        (
-            "Window",
-            "memory_bytes",
-            "wf_window_memory_bytes",
-            MetricKind::Gauge,
-        ),
-        (
-            "Window",
-            "window_capacity_bytes",
-            "wf_window_memory_capacity_bytes",
-            MetricKind::Gauge,
-        ),
-        (
-            "Window",
-            "late_total",
-            "wf_window_late_total",
-            MetricKind::Counter,
-        ),
-        (
-            "Rule",
-            "events_total",
-            "wf_rule_events_total",
-            MetricKind::Counter,
-        ),
-        (
-            "Rule",
-            "matches_total",
-            "wf_rule_matches_total",
-            MetricKind::Counter,
-        ),
-        (
-            "Rule",
-            "instances",
-            "wf_rule_instances_total",
-            MetricKind::Gauge,
-        ),
-        (
-            "Event",
-            "e2e_latency_seconds_p99",
-            "wf_event_e2e_latency_second_p99",
-            MetricKind::Gauge,
-        ),
-        (
-            "Alert",
-            "emitted_total",
-            "wf_alert_emitted_total",
-            MetricKind::Counter,
-        ),
-        (
-            "Alert",
-            "sink_dispatch_failed_total",
-            "wf_alert_dispatch_failed_total",
-            MetricKind::Counter,
-        ),
-    ];
-    for (stage, name, output, kind) in cases {
-        let input = json!({"stage":stage,"name":name,"value":7,"total":3,"success":2,"label":"business",
-            "wp_source_type":"kafka","wp_access_ip":"node","wp_package_name":"pkg","wp_rule_name":"rule","wp_sink_group":"group","wp_sink_name":"sink",
-            "machine":"machine","scope_key":"-"});
-        let sample = first_update(&mapper, &input);
-        assert_eq!(sample.name, output);
-        assert_eq!(sample.kind, kind);
-        assert!(sample.help.is_some());
-        assert_eq!(
-            sample.value,
-            if stage == "Pick" || stage == "Parse" {
-                3.0
-            } else if stage == "Sink" {
-                2.0
-            } else {
-                7.0
-            }
-        );
-        assert!(!sample.labels.contains_key("tenant_id"));
-        if stage == "Alert" && name == "emitted_total" {
-            assert!(sample.labels.contains_key("machine_name"));
-            assert_eq!(sample.labels["scope_key"], "-");
-        }
-    }
-    assert!(
-        map_json_record(
-            &mapper,
-            &json!({"stage":"Pick","name":"parse_stat","total":3})
-        )
-        .unwrap()
-        .is_empty()
-    );
-    assert!(
-        map_json_record(&mapper, &json!({"stage":"Alloc","name":"alloc_stat"}))
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        map_json_record(&mapper, &json!({"stage":"Pick"}))
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        map_json_record(&mapper, &json!({"name":"pick_stat"}))
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        conf.metrics
-            .iter()
-            .all(|rule| !rule.output_name.as_deref().unwrap().contains("cpu_usage"))
-    );
-}
-
-#[test]
-fn timestamps_units_formats_offsets_and_errors() {
-    for (unit, value) in [
-        (TimeUnit::S, 1),
-        (TimeUnit::Ms, 1000),
-        (TimeUnit::Us, 1_000_000),
-        (TimeUnit::Ns, 1_000_000_000),
-    ] {
-        let conf = VictoriaMetric {
-            time_unit: unit,
-            ..timed()
-        };
-        assert_eq!(
-            update(&conf, json!({"__name__":"a","values":1,"ts":value})).timestamp,
-            Some(1000)
-        );
-        assert_eq!(
-            update(
-                &conf,
-                json!({"__name__":"a","values":1,"ts":value.to_string()})
-            )
-            .timestamp,
-            Some(1000)
-        );
-    }
-    let conf = VictoriaMetric {
-        time_format: Some("%Y-%m-%d %H:%M:%S%.f".into()),
-        time_zone: Some("+08:00".into()),
-        ..timed()
-    };
+    record.append(DataField::from_int("values", 1));
+    record.append(DataField::from_int("ts", 1739000000123));
     assert_eq!(
-        update(
-            &conf,
-            json!({"__name__":"a","values":1,"ts":"2020-01-01 08:00:00.123456789"})
-        )
-        .timestamp,
-        Some(1_577_836_800_123)
-    );
-    let conf = VictoriaMetric {
-        time_format: Some("%Y-%m-%dT%H:%M:%S%:z".into()),
-        ..timed()
-    };
-    assert_eq!(
-        update(
-            &conf,
-            json!({"__name__":"a","values":1,"ts":"2020-01-01T08:00:00+08:00"})
-        )
-        .timestamp,
-        Some(1_577_836_800_000)
-    );
-    let permissive = VictoriaMetric {
-        time_format: Some("%Y-%m-%dT%H:%M:%S%#z".into()),
-        ..timed()
-    };
-    assert_eq!(
-        update(
-            &permissive,
-            json!({"__name__":"a","values":1,"ts":"2020-01-01T08:00:00+08"})
-        )
-        .timestamp,
-        Some(1_577_836_800_000)
+        first_data_record_update(&mapper, &record).timestamp,
+        sample.timestamp
     );
     for ts in [
         json!(0),
         json!(1.5),
-        json!("bad"),
-        json!("999999999999999999999999999999999999999"),
-        Value::Null,
+        json!(true),
+        json!(null),
+        json!(u64::MAX),
+        json!("1739000000123"),
+        json!("2026-01-01T00:00:00Z"),
     ] {
-        assert!(
-            map_json_record(
-                &Mapper::new(&timed()).unwrap(),
-                &json!({"__name__":"a","values":1,"ts":ts})
-            )
-            .is_err()
-        );
+        assert!(map_json_record(&mapper, &json!({"__name__":"a","values":1,"ts":ts})).is_err());
     }
-    assert!(
-        map_json_record(
-            &Mapper::new(&timed()).unwrap(),
-            &json!({"__name__":"a","values":1})
-        )
-        .is_err()
-    );
-    assert!(
-        map_json_record(
-            &Mapper::new(&conf).unwrap(),
-            &json!({"__name__":"a","values":1,"ts":"invalid"})
-        )
-        .is_err()
-    );
+    assert!(map_json_record(&mapper, &json!({"__name__":"a","values":1})).is_err());
 }
 
 #[test]
@@ -963,8 +590,7 @@ async fn batches_fail_atomically_for_every_input_interface() {
 
 #[tokio::test]
 async fn different_label_sets_coexist_and_snapshots_keep_latest_value() {
-    let mut conf = config();
-    conf.keep_labels = None;
+    let conf = config();
     let mut sink = make_sink(conf);
     sink.sink_str(r#"{"__name__":"a","values":1,"host":"x"}"#)
         .await
@@ -1009,35 +635,31 @@ async fn different_label_sets_coexist_and_snapshots_keep_latest_value() {
 }
 
 #[tokio::test]
-async fn rules_allow_separate_shapes_and_emit_for_each_matching_rule() {
-    let conf = spec(json!({
-        "mapping": "rules",
-        "metrics": [
-            {"match_fields": {"/a": 1, "/b": 2}, "output_name": "requests_total",
-             "value_field": "/left", "type": "counter", "labels": {"a": "/a", "b": "/b"}},
-            {"match_fields": {"/c": 1, "/d": 1}, "output_name": "requests_total",
-             "value_field": "/right", "type": "counter", "labels": {"c": "/c", "d": "/d"}}
-        ]
-    }));
-    let mut sink = make_sink(VictoriaMetric::from_params(&conf.params).unwrap());
-    sink.sink_str(r#"[{"a":1,"b":2,"left":3},{"c":1,"d":1,"right":5}]"#)
-        .await
-        .unwrap();
-    sink.sink_str(r#"[{"a":1,"b":2,"left":7},{"a":1,"b":2,"c":1,"d":1,"left":1,"right":1},{"c":1,"d":1,"right":2}]"#)
-        .await
-        .unwrap();
-    let series = snapshots(&sink);
-    assert_eq!(series.len(), 2);
+async fn monitoring_example_accumulates_only_declared_counters() {
+    let mut sink = make_sink(monitoring());
+    for value in [3, 4] {
+        for name in ["wparse_receive_data", "load"] {
+            sink.sink_str(
+                &json!({"__name__":name,"values":value,"ts":1798020001234_i64,"instance":"12345","source_name":"source-a"}).to_string(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let samples = snapshots(&sink);
+    assert_eq!(samples.len(), 2);
+    for s in &samples {
+        assert_eq!(s.timestamp, Some(1798020001234));
+        assert_eq!(s.labels["instance"], "12345");
+        assert_eq!(s.labels["source_name"], "source-a");
+        assert_eq!(s.labels.len(), 2);
+    }
     assert!(
-        series
+        samples
             .iter()
-            .any(|sample| sample.labels.contains_key("a") && sample.value == 11.0)
+            .any(|s| s.name == "wparse_receive_data" && s.value == 7.0)
     );
-    assert!(
-        series
-            .iter()
-            .any(|sample| sample.labels.contains_key("c") && sample.value == 8.0)
-    );
+    assert!(samples.iter().any(|s| s.name == "load" && s.value == 4.0));
 }
 
 #[tokio::test]
@@ -1054,8 +676,7 @@ async fn counter_overflow_uses_prometheus_behavior() {
 
 #[test]
 fn registry_snapshot_encoding_preserves_schema_labels_and_latest_timestamp() {
-    let mut conf = timed();
-    conf.keep_labels = Some(vec!["host".into()]);
+    let conf = timed();
     let mut first = update(
         &conf,
         json!({"__name__":"sample","values":3,"ts":1000,"host":"line\n\"\\"}),
@@ -1087,7 +708,7 @@ fn registry_snapshot_encoding_preserves_schema_labels_and_latest_timestamp() {
         .unwrap();
     let text =
         String::from_utf8(encode(&counter_shared.lock().unwrap().gather()).unwrap()).unwrap();
-    assert!(text.contains("# TYPE http_requests_total counter"));
+    assert!(text.contains("# TYPE requests counter"));
     assert!(!text.contains("# HELP"));
 }
 

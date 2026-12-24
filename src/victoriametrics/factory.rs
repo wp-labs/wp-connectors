@@ -15,10 +15,10 @@ impl SinkFactory for VictoriaMetricFactory {
     fn kind(&self) -> &'static str {
         "victoriametrics"
     }
-    /// 解析配置并校验映射规则及 sink 名称。
+    /// 解析配置并校验指标定义及 sink 名称。
     fn validate_spec(&self, spec: &SinkSpec) -> SinkResult<()> {
         let sink_config = VictoriaMetric::from_params(&spec.params)?;
-        // Mapper 构造会统一校验配置、字段映射及规则；工厂只补充 spec.name 校验。
+        // Mapper 构造会统一校验配置、字段路径及指标定义；工厂只补充 spec.name 校验。
         Mapper::new(&sink_config)?;
         if spec.name.trim().is_empty() {
             return Err(super::config::invalid("sink.name 不能为空"));
@@ -44,16 +44,11 @@ impl SinkDefProvider for VictoriaMetricFactory {
                 "api_path",
                 "flush_secs",
                 "timeout_secs",
-                "mapping",
                 "name_field",
                 "value_field",
                 "time_field",
-                "time_format",
-                "time_unit",
-                "time_zone",
                 "keep_labels",
                 "drop_labels",
-                "label_aliases",
                 "metrics",
             ]
             .into_iter()
