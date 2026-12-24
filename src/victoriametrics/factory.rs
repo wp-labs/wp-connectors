@@ -1,11 +1,14 @@
+use std::sync::Arc;
+
 use super::config::VictoriaMetric;
 use super::exporter::VictoriaMetricExporter;
 use super::mapper::Mapper;
 use async_trait::async_trait;
 use wp_connector_api::{
-    ConnectorDef, ConnectorScope, ParamMap, SinkBuildCtx, SinkDefProvider, SinkFactory, SinkHandle,
-    SinkResult, SinkSpec,
+    AsyncCtrl, AsyncRawDataSink, AsyncRecordSink, ConnectorDef, ConnectorScope, ParamMap,
+    SinkBuildCtx, SinkDefProvider, SinkFactory, SinkHandle, SinkResult, SinkSpec,
 };
+use wp_model_core::model::DataRecord;
 
 /// VictoriaMetrics sink 的配置校验、构建和参数注册工厂。
 pub struct VictoriaMetricFactory;
@@ -26,10 +29,26 @@ impl SinkFactory for VictoriaMetricFactory {
         Ok(())
     }
     /// 根据 SinkSpec 创建 sink 句柄并共享同名指标状态。
+    ///
+    /// 兼容模式：配置错误时只告警并返回空操作 sink，不阻塞引擎启动，但该 sink 不生效。
     async fn build(&self, spec: &SinkSpec, _ctx: &SinkBuildCtx) -> SinkResult<SinkHandle> {
+        match Self::build_exporter(spec) {
+            Ok(exporter) => Ok(SinkHandle::new(Box::new(exporter))),
+            Err(error) => {
+                log::warn!(
+                    "victoriametrics sink '{}' 配置不可用，已禁用（告警但继续启动）: {error}",
+                    spec.name
+                );
+                Ok(SinkHandle::new(Box::new(DisabledVictoriaMetricSink)))
+            }
+        }
+    }
+}
+impl VictoriaMetricFactory {
+    /// 严格解析并构建 exporter；错误由调用方决定是报错还是降级。
+    fn build_exporter(spec: &SinkSpec) -> SinkResult<VictoriaMetricExporter> {
         let sink_config = VictoriaMetric::from_params(&spec.params)?;
-        let exporter = VictoriaMetricExporter::for_name(&spec.name, sink_config)?;
-        Ok(SinkHandle::new(Box::new(exporter)))
+        VictoriaMetricExporter::for_name(&spec.name, sink_config)
     }
 }
 impl SinkDefProvider for VictoriaMetricFactory {
@@ -50,6 +69,8 @@ impl SinkDefProvider for VictoriaMetricFactory {
                 "keep_labels",
                 "drop_labels",
                 "metrics",
+                "insert_url",
+                "flush_interval_secs",
             ]
             .into_iter()
             .map(str::to_string)
@@ -57,6 +78,41 @@ impl SinkDefProvider for VictoriaMetricFactory {
             default_params: victoriametric_defaults(),
             origin: Some("wp-connectors:victoriametrics_sink".into()),
         }
+    }
+}
+/// 配置不可用时的空操作 sink：接受并丢弃数据，不建立连接、不启动后台任务。
+struct DisabledVictoriaMetricSink;
+#[async_trait]
+impl AsyncRecordSink for DisabledVictoriaMetricSink {
+    async fn sink_record(&mut self, _data: &DataRecord) -> SinkResult<()> {
+        Ok(())
+    }
+    async fn sink_records(&mut self, _data: Vec<Arc<DataRecord>>) -> SinkResult<()> {
+        Ok(())
+    }
+}
+#[async_trait]
+impl AsyncRawDataSink for DisabledVictoriaMetricSink {
+    async fn sink_str(&mut self, _data: &str) -> SinkResult<()> {
+        Ok(())
+    }
+    async fn sink_bytes(&mut self, _data: &[u8]) -> SinkResult<()> {
+        Ok(())
+    }
+    async fn sink_str_batch(&mut self, _data: Vec<&str>) -> SinkResult<()> {
+        Ok(())
+    }
+    async fn sink_bytes_batch(&mut self, _data: Vec<&[u8]>) -> SinkResult<()> {
+        Ok(())
+    }
+}
+#[async_trait]
+impl AsyncCtrl for DisabledVictoriaMetricSink {
+    async fn stop(&mut self) -> SinkResult<()> {
+        Ok(())
+    }
+    async fn reconnect(&mut self) -> SinkResult<()> {
+        Ok(())
     }
 }
 /// 序列化默认配置，并省略未设置的可选字段。

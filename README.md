@@ -237,7 +237,9 @@ VictoriaMetrics 支持 JSON 对象、对象数组和 `DataRecord`。每条记录
 
 同名 worker 共享指标状态；不同名称独立维护状态。名称必须在进程内唯一标识逻辑 sink；跨 group 同名仍会复用。同名 sink 可以使用不同映射，也可以把同一份快照发到不同 VM 地址；传输配置相同的 worker 共用推送任务，传输配置不同时分别推送。指标状态保存当前值，按 `flush_secs` 定时 gather 并推送快照。配置了 `time_field` 时，有新更新的序列带上事件时间，空闲序列省略时间戳并由 VM 使用接收时间。失败时保留当前状态并重试；最后一个 worker 停止时执行有超时的最终推送。
 
-升级时删除 `mapping`。上游负责条件筛选、拆分样本和输出最终指标名。每个指标声明仅支持 `name`、`type` 和 `help`，字段路径统一在全局配置。两个引擎的字段转换、计数语义和切换步骤见 [wparse 与 wfusion 自监控指标改造方案](docs/wparse-wfusion-metrics.md)。
+升级时删除 `mapping`。上游负责条件筛选、拆分样本和输出最终指标名。每个指标声明仅支持 `name`、`type` 和 `help`，字段路径统一在全局配置。迁移步骤与示例见 [使用说明](examples/victoriametrics/README.md)。
+
+兼容模式：`insert_url` 和 `flush_interval_secs` 会告警并自动映射到 `endpoint`/`api_path` 和 `flush_secs`（显式新键优先），`batch_size` 告警后忽略；其他配置错误在 `build` 时只告警并降级为空操作 sink，进程可启动但该 sink 不生效（`validate_spec` 仍返回错误供显式校验使用）。
 
 ## 快速开始
 

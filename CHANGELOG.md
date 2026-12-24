@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.0] - 2026-12-24
+
+### Changed
+
+- **破坏性：VictoriaMetrics sink 改为单记录单样本的通用指标导出**。每条输入记录从 `__name__` / `values` 生成一个样本，指标类型和 HELP 通过可选的 `[[metrics]]` 声明；条件筛选、指标改名和样本拆分上移到上游 OML。旧按 `stage` 硬编码的 WParse/WFusion 分发、本机 CPU/内存采样以及 `mapping` / `match_fields` / `match_name` / `output_name` / `label_aliases` / `time_format` / `time_zone` / `time_unit` / `compat` 等参数已移除；`time_field` 只接受非零 Unix 毫秒整数，Counter 只接受非负增量。
+- **兼容模式**：历史 `insert_url` / `flush_interval_secs` 会自动映射为 `endpoint` + `api_path` / `flush_secs`（告警、显式新键优先），`batch_size` 告警后忽略；配置错误时只记录告警并禁用该 sink，不再阻塞进程启动（`validate_spec` 仍返回错误供显式校验使用）。
+- 同名 sink 共享指标状态，传输配置相同的 worker 共用推送任务；Gauge 取最新值、Counter 累加，失败自动退避重试，最后一个 worker 停止时执行带超时的最终推送。
+
+### Added
+
+- VictoriaMetrics 通用配置与自监控示例：`examples/victoriametrics/fields.toml`、`examples/victoriametrics/monitoring.toml` 及使用说明。
+
 ## [0.27.0] - 2026-12-02
 
 ### Removed

@@ -134,6 +134,7 @@ impl VictoriaMetric {
             })
             .collect();
 
+        Self::normalize_legacy_params(&mut config_fields)?;
         for duration_parameter in ["flush_secs", "timeout_secs"] {
             if let Some(configured_value) = config_fields.get(duration_parameter).cloned() {
                 config_fields.insert(
@@ -150,6 +151,60 @@ impl VictoriaMetric {
         sink_config.api_path = format!("/{}", sink_config.api_path.trim_start_matches('/'));
         // 参数解析仅负责规范化；完整配置校验统一由 Mapper::new 执行。
         Ok(sink_config)
+    }
+
+    /// 兼容历史版本参数：旧键映射为新键并告警，显式指定的新键优先。
+    fn normalize_legacy_params(
+        config_fields: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> SinkResult<()> {
+        if let Some(legacy_flush_secs) = config_fields.remove("flush_interval_secs") {
+            log::warn!("victoriametrics: 参数 `flush_interval_secs` 已弃用，请改用 `flush_secs`");
+            if !config_fields.contains_key("flush_secs") {
+                config_fields.insert("flush_secs".into(), legacy_flush_secs);
+            }
+        }
+        if let Some(legacy_insert_url) = config_fields.remove("insert_url") {
+            log::warn!("victoriametrics: 参数 `insert_url` 已弃用，请改用 `endpoint` + `api_path`");
+            let insert_url = legacy_insert_url
+                .as_str()
+                .ok_or_else(|| invalid("insert_url 必须是 HTTP URL 字符串"))?;
+            let parsed_url = reqwest::Url::parse(insert_url)
+                .map_err(|_| invalid(format!("insert_url 不是有效的 HTTP URL: {insert_url}")))?;
+            if !matches!(parsed_url.scheme(), "http" | "https")
+                || parsed_url.host_str().is_none()
+                || parsed_url.fragment().is_some()
+            {
+                return Err(invalid(format!(
+                    "insert_url 必须是不包含片段的 HTTP URL: {insert_url}"
+                )));
+            }
+            if !config_fields.contains_key("endpoint") {
+                config_fields.insert(
+                    "endpoint".into(),
+                    serde_json::Value::String(parsed_url.origin().ascii_serialization()),
+                );
+            }
+            if !config_fields.contains_key("api_path") {
+                let url_path = parsed_url.path();
+                if !url_path.is_empty() && url_path != "/" {
+                    let mut api_path = url_path.to_string();
+                    if let Some(query) = parsed_url.query() {
+                        api_path.push('?');
+                        api_path.push_str(query);
+                    }
+                    config_fields.insert("api_path".into(), serde_json::Value::String(api_path));
+                } else if let Some(query) = parsed_url.query() {
+                    config_fields.insert(
+                        "api_path".into(),
+                        serde_json::Value::String(format!("/?{query}")),
+                    );
+                }
+            }
+        }
+        if config_fields.remove("batch_size").is_some() {
+            log::warn!("victoriametrics: 参数 `batch_size` 已不再使用，已忽略");
+        }
+        Ok(())
     }
 
     pub(crate) fn validate(&self) -> SinkResult<()> {

@@ -156,7 +156,7 @@ fn defaults_and_factory_register_every_parameter() {
 }
 
 #[tokio::test]
-async fn invalid_durations_fail_validation_and_build() {
+async fn invalid_durations_fail_validation_but_build_returns_disabled_sink() {
     let ctx = SinkBuildCtx::new(".".into());
     for key in ["flush_secs", "timeout_secs"] {
         for value in [
@@ -178,10 +178,17 @@ async fn invalid_durations_fail_validation_and_build() {
             input[key] = value;
             let spec = spec(input);
             assert!(VictoriaMetricFactory.validate_spec(&spec).is_err(), "{key}");
-            assert!(
-                VictoriaMetricFactory.build(&spec, &ctx).await.is_err(),
-                "{key}"
-            );
+            let mut handle = VictoriaMetricFactory
+                .build(&spec, &ctx)
+                .await
+                .unwrap_or_else(|error| panic!("{key} build 应降级为禁用 sink: {error}"));
+            handle
+                .sink
+                .sink_str(r#"{"__name__":"a","values":1}"#)
+                .await
+                .unwrap();
+            handle.sink.stop().await.unwrap();
+            handle.sink.reconnect().await.unwrap();
         }
     }
     assert_eq!(
@@ -190,6 +197,169 @@ async fn invalid_durations_fail_validation_and_build() {
             .flush_secs,
         0.25
     );
+}
+
+#[test]
+fn legacy_transport_keys_are_aliased_to_new_config() {
+    let params = spec(json!({
+        "insert_url":"http://127.0.0.1:8428/api/v1/import/prometheus?extra_label=source%3Dtest",
+        "flush_interval_secs":"2.5",
+        "batch_size":128
+    }));
+    let conf = VictoriaMetric::from_params(&params.params).unwrap();
+    assert_eq!(conf.endpoint, "http://127.0.0.1:8428");
+    assert_eq!(
+        conf.api_path,
+        "/api/v1/import/prometheus?extra_label=source%3Dtest"
+    );
+    assert_eq!(conf.flush_secs, 2.5);
+    assert!(VictoriaMetricFactory.validate_spec(&params).is_ok());
+
+    let explicit_params = spec(json!({
+        "insert_url":"http://legacy:8428/api/v1/import/prometheus",
+        "endpoint":"http://preferred:8428",
+        "api_path":"/preferred",
+        "flush_interval_secs":9,
+        "flush_secs":1
+    }));
+    let explicit = VictoriaMetric::from_params(&explicit_params.params).unwrap();
+    assert_eq!(explicit.endpoint, "http://preferred:8428");
+    assert_eq!(explicit.api_path, "/preferred");
+    assert_eq!(explicit.flush_secs, 1.0);
+}
+
+#[test]
+fn legacy_transport_keys_cover_root_paths_query_and_invalid_urls() {
+    // 只有根路径时保留默认 api_path。
+    let root_url = spec(json!({"insert_url":"http://127.0.0.1:8428"}));
+    let conf = VictoriaMetric::from_params(&root_url.params).unwrap();
+    assert_eq!(conf.endpoint, "http://127.0.0.1:8428");
+    assert_eq!(conf.api_path, "/api/v1/import/prometheus");
+
+    // 根路径加查询参数时把查询参数带入 api_path。
+    let root_query = spec(json!({"insert_url":"http://127.0.0.1:8428/?extra_label=a%3Db"}));
+    let conf = VictoriaMetric::from_params(&root_query.params).unwrap();
+    assert_eq!(conf.endpoint, "http://127.0.0.1:8428");
+    assert_eq!(conf.api_path, "/?extra_label=a%3Db");
+
+    // 只使用旧刷新间隔键，其余参数保持默认。
+    let only_flush = spec(json!({
+        "endpoint":"http://127.0.0.1:8428",
+        "flush_interval_secs":3
+    }));
+    let conf = VictoriaMetric::from_params(&only_flush.params).unwrap();
+    assert_eq!(conf.flush_secs, 3.0);
+    assert_eq!(conf.api_path, "/api/v1/import/prometheus");
+
+    for invalid_url in [
+        json!(123),
+        json!("not-a-url"),
+        json!("file:///tmp/metrics"),
+        json!("http://127.0.0.1:8428/api/v1/import/prometheus#fragment"),
+    ] {
+        let invalid_spec = spec(json!({"insert_url":invalid_url}));
+        assert!(
+            VictoriaMetricFactory.validate_spec(&invalid_spec).is_err(),
+            "{invalid_url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_configs_build_disabled_sink_without_registering_runtime() {
+    let ctx = SinkBuildCtx::new(".".into());
+    let invalid_configs = [
+        json!({"mapping":"rules"}),
+        json!({"time_format":"%s"}),
+        json!({"metrics":[{"name":"bad-name"}]}),
+        json!({"unknown":true}),
+        json!({"insert_url":"file:///tmp/metrics"}),
+        json!({"keep_labels":["/nested/key"]}),
+        json!({"flush_secs":0}),
+    ];
+    for (index, params) in invalid_configs.into_iter().enumerate() {
+        let mut sink_spec = spec(params);
+        let sink_name = format!("vm-disabled-{}-{index}", std::process::id());
+        sink_spec.name = sink_name.clone();
+        let mut handle = VictoriaMetricFactory
+            .build(&sink_spec, &ctx)
+            .await
+            .unwrap_or_else(|error| panic!("invalid config should degrade: {error}"));
+        let mut record = DataRecord::default();
+        record.append(DataField::from_chars("__name__", "a"));
+        handle.sink.sink_record(&record).await.unwrap();
+        handle
+            .sink
+            .sink_records(vec![Arc::new(record)])
+            .await
+            .unwrap();
+        handle
+            .sink
+            .sink_str(r#"{"__name__":"a","values":1}"#)
+            .await
+            .unwrap();
+        handle
+            .sink
+            .sink_bytes(br#"{"__name__":"a","values":1}"#)
+            .await
+            .unwrap();
+        handle
+            .sink
+            .sink_str_batch(vec![r#"{"__name__":"a","values":1}"#])
+            .await
+            .unwrap();
+        handle
+            .sink
+            .sink_bytes_batch(vec![br#"{"__name__":"a","values":1}"#])
+            .await
+            .unwrap();
+        handle.sink.stop().await.unwrap();
+        handle.sink.reconnect().await.unwrap();
+        assert!(
+            !RUNTIMES.lock().unwrap().contains_key(&sink_name),
+            "{sink_name} 不应注册 runtime"
+        );
+    }
+    let mut empty_name = spec(json!({}));
+    empty_name.name.clear();
+    let mut handle = VictoriaMetricFactory
+        .build(&empty_name, &ctx)
+        .await
+        .unwrap();
+    handle.sink.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_transport_config_builds_enabled_runtime() {
+    let ctx = SinkBuildCtx::new(".".into());
+    let sink_name = format!("vm-legacy-enabled-{}", std::process::id());
+    let mut sink_spec = spec(json!({
+        "insert_url":"http://127.0.0.1:1/api/v1/import/prometheus?extra_label=source%3Dtest",
+        "flush_interval_secs":60,
+        "batch_size":16
+    }));
+    sink_spec.name = sink_name.clone();
+    assert!(VictoriaMetricFactory.validate_spec(&sink_spec).is_ok());
+    let mut handle = VictoriaMetricFactory.build(&sink_spec, &ctx).await.unwrap();
+    {
+        let registrations = RUNTIMES.lock().unwrap();
+        let named = registrations
+            .get(&sink_name)
+            .expect("合法历史配置应注册真实 runtime");
+        let runtime = named
+            .runtimes
+            .iter()
+            .filter_map(|runtime| runtime.upgrade())
+            .next()
+            .expect("runtime weak ref should upgrade");
+        assert_eq!(runtime.transport_config.endpoint, "http://127.0.0.1:1");
+        assert_eq!(
+            runtime.transport_config.api_path,
+            "/api/v1/import/prometheus?extra_label=source%3Dtest"
+        );
+        assert_eq!(runtime.transport_config.flush_secs, 60.0);
+    }
+    handle.sink.stop().await.unwrap();
 }
 
 #[test]

@@ -32,7 +32,12 @@ ts = pipe read(event_time) | Time::to_ts_ms ;
 {"__name__":"requests","values":3,"ts":1739000000123,"instance":"node-a"}
 ```
 
-升级时将条件筛选、指标改名和样本拆分移到上游。删除 `mapping`、`match_fields`、`match_name`、`output_name` 和单项字段路径覆盖。用最终指标名填写 `[[metrics]].name`。同时删除全局 `time_format`、`time_zone`、`time_unit`、`label_aliases` 和规则中的 `labels`、`compat`。旧参数会导致校验失败。
+升级时将条件筛选、指标改名和样本拆分移到上游。删除 `mapping`、`match_fields`、`match_name`、`output_name` 和单项字段路径覆盖。用最终指标名填写 `[[metrics]].name`。同时删除全局 `time_format`、`time_zone`、`time_unit`、`label_aliases` 和规则中的 `labels`、`compat`。旧参数不生效；`validate_spec` 会报错，但 `build` 只告警并返回禁用的空操作 sink，不阻塞引擎启动。
+
+## 兼容模式
+
+- 历史传输参数会被兼容：`insert_url` 映射为 `endpoint` + `api_path`，`flush_interval_secs` 映射为 `flush_secs`，`batch_size` 忽略；均会输出告警，显式配置的新键优先。
+- `validate_spec` 仍严格校验；`build` 遇到配置错误时只输出告警并返回空操作 sink，引擎可以正常启动，但该 sink 不生效（不会建立连接或启动后台任务）。
 
 ## 接入示例
 
