@@ -322,6 +322,39 @@ pub(crate) struct Mapper {
     drop_labels: HashSet<String>,
 }
 
+/// 将输入字段名归一化为合法的 Prometheus 标签名。
+///
+/// 标签名只允许 `[a-zA-Z_][a-zA-Z0-9_]*`：其余字符替换为 `_`，
+/// 数字开头补 `_` 前缀；归一化后开头的多个 `_` 收成单个 `_`，
+/// 避免归一化结果落入保留的 `__` 前缀。空名称和原始字段名带 `__` 保留前缀会报错。
+fn normalize_label_name(name: &str) -> SinkResult<String> {
+    if name.is_empty() {
+        return Err(invalid("标签名不能为空"));
+    }
+    if name.starts_with("__") {
+        return Err(invalid(format!(
+            "标签 {name} 使用保留前缀，请在上游 OML 中处理"
+        )));
+    }
+    let mut normalized = String::with_capacity(name.len() + 1);
+    for (position, character) in name.chars().enumerate() {
+        let character = if character.is_ascii_alphanumeric() || character == '_' {
+            character
+        } else {
+            '_'
+        };
+        if position == 0 && character.is_ascii_digit() {
+            normalized.push('_');
+        }
+        normalized.push(character);
+    }
+    if normalized.starts_with('_') {
+        let body = normalized.trim_start_matches('_');
+        normalized = format!("_{body}");
+    }
+    Ok(normalized)
+}
+
 /// 将普通字段名转换为 JSON Pointer，并转义路径中的特殊字符。
 fn pointer(field_path: &str) -> String {
     // 不带前导斜杠的是字面顶层字段名；转义斜杠和波浪号以生成稳定的比较键。
@@ -417,7 +450,7 @@ impl Mapper {
         })
     }
 
-    /// 先排除样本元数据和被过滤的字段，再按原名写入标量标签。
+    /// 先排除样本元数据和被过滤的字段，再按归一化后的名字写入标量标签。
     fn map_labels(&self, input: InputRecord<'_>) -> SinkResult<BTreeMap<String, String>> {
         let mut labels = BTreeMap::new();
         input.for_each_field(|name, value| {
@@ -431,12 +464,12 @@ impl Mapper {
                 return Ok(());
             }
             if let Some(value) = value.scalar() {
-                if name.starts_with("__") {
+                let label_name = normalize_label_name(name)?;
+                if labels.insert(label_name.clone(), value).is_some() {
                     return Err(invalid(format!(
-                        "标签 {name} 使用保留前缀，请在上游 OML 中处理"
+                        "标签 {name} 归一化为 {label_name} 后与其它字段冲突，请在上游 OML 中改名或加入 drop_labels"
                     )));
                 }
-                labels.insert(name.to_owned(), value);
             }
             Ok(())
         })?;

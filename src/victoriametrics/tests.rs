@@ -511,6 +511,57 @@ fn retired_options_and_reserved_labels_are_rejected() {
 }
 
 #[test]
+fn label_names_are_normalized_to_prometheus_rules() {
+    let mapper = Mapper::new(&config()).unwrap();
+    let sample = first_update(
+        &mapper,
+        &json!({
+            "__name__":"load",
+            "values":1,
+            "wist-gw_id":"gw-1",
+            "9lives":2,
+            "a.b:c":"d",
+            "--flag":"on",
+            "正常":"x",
+            "host":"h"
+        }),
+    );
+    assert_eq!(
+        sample.labels,
+        BTreeMap::from([
+            ("_".into(), "x".into()),
+            ("_9lives".into(), "2".into()),
+            ("_flag".into(), "on".into()),
+            ("a_b_c".into(), "d".into()),
+            ("host".into(), "h".into()),
+            ("wist_gw_id".into(), "gw-1".into()),
+        ])
+    );
+    // 归一化后的标签可通过 prometheus crate 的标签名校验。
+    SharedMetricStore::new()
+        .lock()
+        .unwrap()
+        .apply(std::slice::from_ref(&sample))
+        .unwrap();
+    // 归一化后与其它字段冲突、空名称和保留前缀仍然报错。
+    for object in [
+        json!({"__name__":"load","values":1,"a-b":"x","a_b":"y"}),
+        json!({"__name__":"load","values":1,"":"empty"}),
+        json!({"__name__":"load","values":1,"__internal":"x"}),
+    ] {
+        assert!(map_json_record(&mapper, &object).is_err(), "{object}");
+    }
+    // keep_labels / drop_labels 仍按原始字段名匹配。
+    let mut conf = config();
+    conf.drop_labels = vec!["wist-gw_id".into()];
+    let sample = update(
+        &conf,
+        json!({"__name__":"load","values":1,"wist-gw_id":"gw","host":"h"}),
+    );
+    assert_eq!(sample.labels, BTreeMap::from([("host".into(), "h".into())]));
+}
+
+#[test]
 fn example_preserves_input_name() {
     let conf: VictoriaMetric =
         toml::from_str(include_str!("../../examples/victoriametrics/fields.toml")).unwrap();

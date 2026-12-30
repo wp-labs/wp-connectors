@@ -235,6 +235,8 @@ VictoriaMetrics 支持 JSON 对象、对象数组和 `DataRecord`。每条记录
 
 可用 `keep_labels` 和 `drop_labels` 过滤顶层标量标签，改名由上游 OML 处理。上游提供的 `instance` 不受这两项过滤限制，缺失时不补充。可选的 `time_field` 只接受 Unix 毫秒整数（OML `Time::to_ts_ms`）。
 
+标签名按 Prometheus 规则归一化：`[A-Za-z0-9_]` 之外的字符替换为 `_`（例如 `wist-gw_id` → `wist_gw_id`），数字开头补 `_`，归一化后开头的多个 `_` 收成单个 `_`；归一化后与其他字段冲突或字段名带保留前缀 `__` 会报错。`keep_labels` / `drop_labels` 按原始字段名匹配。
+
 同名 worker 共享指标状态；不同名称独立维护状态。名称必须在进程内唯一标识逻辑 sink；跨 group 同名仍会复用。同名 sink 可以使用不同映射，也可以把同一份快照发到不同 VM 地址；传输配置相同的 worker 共用推送任务，传输配置不同时分别推送。指标状态保存当前值，按 `flush_secs` 定时 gather 并推送快照。配置了 `time_field` 时，有新更新的序列带上事件时间，空闲序列省略时间戳并由 VM 使用接收时间。失败时保留当前状态并重试；最后一个 worker 停止时执行有超时的最终推送。
 
 升级时删除 `mapping`。上游负责条件筛选、拆分样本和输出最终指标名。每个指标声明仅支持 `name`、`type` 和 `help`，字段路径统一在全局配置。迁移步骤与示例见 [使用说明](examples/victoriametrics/README.md)。

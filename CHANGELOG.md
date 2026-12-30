@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.1] - 2026-12-31
+
+### Fixed
+
+- **不合法的 Prometheus 标签名不再导致整条记录被丢弃**：输入字段名中 `[A-Za-z0-9_]` 之外的字符归一化为 `_`（数字开头补 `_` 前缀，归一化后开头的多个 `_` 收成单个 `_`），例如全局 tag `wist-gw_id` 现在输出为 `wist_gw_id` 标签，不再报 `'wist-gw_id' is not a valid label name` 并丢失记录。归一化后与其它字段冲突，或字段名带保留前缀 `__`，仍返回明确错误；`keep_labels` / `drop_labels` 继续按原始字段名匹配。
+
 ## [0.28.0] - 2026-12-24
 
 ### Changed

@@ -6,7 +6,7 @@
 
 - [fields.toml](fields.toml) 从 `__name__` 和 `values` 读取指标名和值，每条记录生成一个样本。用全局 `name_field` 和 `value_field` 可指定其他字段名或 JSON Pointer。
 - [monitoring.toml](monitoring.toml) 展示 wparse / wfusion 自监控已输出 `__name__`、`values`、`ts` 和 `instance` 时的配置。`[[metrics]]` 可省略。声明时 `name` 必须唯一且与输入名一致，`type` 默认 `gauge`，`counter` 只接受非负增量，`help` 可选。未声明的指标仍按 Gauge 写入。
-- 除当前映射的样本字段外，顶层标量按原名作为标签。对象、数组和 null 跳过。请在 OML 中选择字段、改名、补充实例信息并去掉以 `__` 开头的保留标签。建议一条输入只携带一个样本值，以免其他数值成为标签。
+- 除当前映射的样本字段外，顶层标量作为标签。标签名按 Prometheus 规则归一化：`[A-Za-z0-9_]` 之外的字符替换为 `_`，数字开头补 `_`，归一化后开头的多个 `_` 收成单个 `_`；例如 `wist-gw_id` 输出为 `wist_gw_id`。归一化后与其他字段冲突会报错，可改用 OML 改名或 `drop_labels` 排除。对象、数组和 null 跳过。请在 OML 中选择字段、改名、补充实例信息并去掉以 `__` 开头的保留标签。建议一条输入只携带一个样本值，以免其他数值成为标签。
 
 ## 标签过滤
 
